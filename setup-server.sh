@@ -92,7 +92,7 @@ cleanup_and_exit() {
   [ "$TRACK_SWAP_CREATED" = true ] && echo -e "  • Swapfile (2GB):         ${CYAN}/swapfile${NC}"
   echo ""
 
-  read -erp "👉 Do you want to clean up (rollback) these newly created resources? [y/N]: " ROLLBACK_CONFIRM <&3
+  _prompt_read ROLLBACK_CONFIRM "👉 Do you want to clean up (rollback) these newly created resources? [y/N]: "
   ROLLBACK_CONFIRM="${ROLLBACK_CONFIRM:-N}"
 
   if [[ "$ROLLBACK_CONFIRM" =~ ^[Yy]$ ]]; then
@@ -208,6 +208,14 @@ print_nav_hint_skip() {
   echo -e "  ${BOLD}▸ Tip:${NC}        Type ${CYAN}back${NC} to go back  |  Type ${CYAN}skip${NC} to skip this step  |  Type ${CYAN}exit${NC} to quit."
 }
 
+# Prints prompt visibly (even when stdin is piped via curl | bash) and reads with readline (-e)
+_prompt_read() {
+  local _var="$1"
+  local _prompt="$2"
+  printf "%s" "$_prompt" >/dev/tty 2>/dev/null || printf "%s" "$_prompt" >&2
+  IFS= read -er "$_var" <&3
+}
+
 # Shared nav-word resolver — call after every read
 # Sets global _NAV_ACTION: "back", "skip", "exit", or ""
 _resolve_nav() {
@@ -272,7 +280,7 @@ if [ "$CURRENT_STEP" -eq 1 ]; then
   echo ""
 
   while true; do
-    read -erp "👉 Enter Domain Name [${DOMAIN_NAME:-required}]: " RAW_DOMAIN <&3
+    _prompt_read RAW_DOMAIN "👉 Enter Domain Name [${DOMAIN_NAME:-required}]: "
     _resolve_nav "$RAW_DOMAIN"
     [[ "$_NAV_ACTION" == "back" ]] && { log_warn "Already at step 1 — cannot go back further."; continue; }
     [[ "$_NAV_ACTION" == "skip" ]] && { log_warn "Domain name is required and cannot be skipped."; continue; }
@@ -292,7 +300,7 @@ if [ "$CURRENT_STEP" -eq 1 ]; then
   echo ""
 
   while true; do
-    read -erp "👉 Enter Admin Email for SSL [default: ${SSL_EMAIL:-required}]: " _IN <&3
+    _prompt_read _IN "👉 Enter Admin Email for SSL [default: ${SSL_EMAIL:-required}]: "
     _resolve_nav "$_IN"
     [[ "$_NAV_ACTION" == "back" ]] && { log_warn "Already at step 1 — cannot go back further."; continue; }
     [[ "$_NAV_ACTION" == "skip" ]] && { log_warn "SSL email is required and cannot be skipped."; continue; }
@@ -322,7 +330,7 @@ if [ "$CURRENT_STEP" -eq 2 ]; then
 
   SKIP_REPO=false
   while true; do
-    read -erp "👉 Enter GitHub Repository URL [${GIT_REPO_URL:-required}]: " _IN <&3
+    _prompt_read _IN "👉 Enter GitHub Repository URL [${GIT_REPO_URL:-required}]: "
     _resolve_nav "$_IN"
     [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=1; break; }
     [[ "$_NAV_ACTION" == "skip" ]] && {
@@ -356,8 +364,10 @@ if [ "$CURRENT_STEP" -eq 2 ]; then
   echo ""
 
   if [ "$SKIP_REPO" = false ]; then
+    print_info_field "Git branch to clone and deploy."
+    print_default_field "${GIT_BRANCH:-main} (press Enter to accept default)"
     while true; do
-      read -erp "👉 Enter Git Branch [default: ${GIT_BRANCH:-main}]: " _IN <&3
+      _prompt_read _IN "👉 Enter Git Branch [default: ${GIT_BRANCH:-main}]: "
       _resolve_nav "$_IN"
       [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=1; break; }
       [[ "$_NAV_ACTION" == "skip" ]] && { SKIP_REPO=true; log_warn "Git clone skipped."; break; }
@@ -374,7 +384,7 @@ if [ "$CURRENT_STEP" -eq 2 ]; then
   print_info_field "Directory path on this server where the application resides."
   print_default_field "$_DEFAULT_DIR (press Enter to accept default)"
   while true; do
-    read -erp "👉 Enter Installation Directory [default: $_DEFAULT_DIR]: " _IN <&3
+    _prompt_read _IN "👉 Enter Installation Directory [default: $_DEFAULT_DIR]: "
     _resolve_nav "$_IN"
     [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=1; break; }
     [[ "$_NAV_ACTION" == "skip" ]] && { log_warn "App directory is needed for .env/Nginx. Accepting default or enter a path."; continue; }
@@ -389,7 +399,7 @@ if [ "$CURRENT_STEP" -eq 2 ]; then
   print_hint_field "Nginx will receive external HTTPS traffic and proxy it to this internal port."
   print_default_field "${APP_PORT:-5000} (press Enter to accept default)"
   while true; do
-    read -erp "👉 Enter Node.js App Port [default: ${APP_PORT:-5000}]: " _IN <&3
+    _prompt_read _IN "👉 Enter Node.js App Port [default: ${APP_PORT:-5000}]: "
     _resolve_nav "$_IN"
     [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=1; break; }
     [[ "$_NAV_ACTION" == "skip" ]] && { log_warn "App port is needed for Nginx proxy. Accepting default or enter a port."; continue; }
@@ -417,8 +427,9 @@ if [ "$CURRENT_STEP" -eq 3 ]; then
 
   SKIP_POSTGRES=false
 
+  print_example_field "${CLEAN_APP_NAME}_db"
   while true; do
-    read -erp "👉 Enter Database Name [${DB_NAME:-required}] (or 'skip'/'back'/'exit'): " _IN <&3
+    _prompt_read _IN "👉 Enter Database Name [${DB_NAME:-required}] (or 'skip'/'back'/'exit'): "
     _resolve_nav "$_IN"
     [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
     [[ "$_NAV_ACTION" == "skip" ]] && {
@@ -439,8 +450,9 @@ if [ "$CURRENT_STEP" -eq 3 ]; then
   [ "$CURRENT_STEP" -ne 3 ] && continue
   echo ""
 
+  print_example_field "${CLEAN_APP_NAME}_user"
   while true; do
-    read -erp "👉 Enter Database Username [${DB_USER:-required}] (or 'skip'/'back'/'exit'): " _IN <&3
+    _prompt_read _IN "👉 Enter Database Username [${DB_USER:-required}] (or 'skip'/'back'/'exit'): "
     _resolve_nav "$_IN"
     [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
     [[ "$_NAV_ACTION" == "skip" ]] && {
@@ -464,7 +476,7 @@ if [ "$CURRENT_STEP" -eq 3 ]; then
   print_info_field "Password for this PostgreSQL user."
   print_hint_field "Type a custom password, or press Enter to auto-generate a secure random 16-char password."
   while true; do
-    read -erp "👉 Enter Database Password (press Enter to auto-generate) [back/skip]: " _IN <&3
+    _prompt_read _IN "👉 Enter Database Password (press Enter to auto-generate) [back/skip]: "
     _resolve_nav "$_IN"
     [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
     [[ "$_NAV_ACTION" == "skip" ]] && {
@@ -488,7 +500,7 @@ if [ "$CURRENT_STEP" -eq 3 ]; then
   print_hint_field "Opens PostgreSQL port 5432 in firewall and updates pg_hba.conf."
   print_default_field "${ALLOW_PG_REMOTE:-Y} (press Enter to allow, or 'n' to keep localhost-only)"
   while true; do
-    read -erp "👉 Enable remote PostgreSQL access? [Y/n/back/skip]: " _IN <&3
+    _prompt_read _IN "👉 Enable remote PostgreSQL access? [Y/n/back/skip]: "
     _resolve_nav "$_IN"
     [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
     [[ "$_NAV_ACTION" == "skip" ]] && {
@@ -514,7 +526,7 @@ if [ "$CURRENT_STEP" -eq 3 ]; then
     print_hint_field "For high security, enter your computer's public IP (from https://ipinfo.io/ip)."
     print_hint_field "Press Enter to allow connections from any IP address (0.0.0.0/0)."
     while true; do
-      read -erp "👉 Enter your Local Public IP [press Enter for 0.0.0.0/0]: " _IN <&3
+      _prompt_read _IN "👉 Enter your Local Public IP [press Enter for 0.0.0.0/0]: "
       _resolve_nav "$_IN"
       [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
       [[ "$_NAV_ACTION" == "skip" ]] && {
@@ -553,7 +565,7 @@ if [ "$CURRENT_STEP" -eq 4 ]; then
 
   print_default_field "${REDIS_PORT:-6379} (press Enter to accept default, or type 'skip' to skip Redis)"
   while true; do
-    read -erp "👉 Enter Redis Port [default: ${REDIS_PORT:-6379}]: " _IN <&3
+    _prompt_read _IN "👉 Enter Redis Port [default: ${REDIS_PORT:-6379}]: "
     _resolve_nav "$_IN"
     [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=3; break; }
     [[ "$_NAV_ACTION" == "skip" ]] && {
@@ -575,7 +587,7 @@ if [ "$CURRENT_STEP" -eq 4 ]; then
   print_hint_field "Redis is bound to localhost (127.0.0.1) only, so a password is optional."
   print_default_field "None (press Enter for no password)"
   while true; do
-    read -erp "👉 Enter Redis Password (optional, press Enter for none) [back/skip]: " _IN <&3
+    _prompt_read _IN "👉 Enter Redis Password (optional, press Enter for none) [back/skip]: "
     _resolve_nav "$_IN"
     [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=3; break; }
     [[ "$_NAV_ACTION" == "skip" ]] && {
@@ -632,7 +644,7 @@ if [ "$CURRENT_STEP" -eq 5 ]; then
   _BACK_FROM_ENV=false
 
   while true; do
-    if ! read -erp "👉 Do you want to paste additional .env variables now? [y/N/back/exit]: " HAS_EXTRA_ENV <&3; then
+    if ! _prompt_read HAS_EXTRA_ENV "👉 Do you want to paste additional .env variables now? [y/N/back/exit]: "; then
       HAS_EXTRA_ENV="n"
     fi
     HAS_EXTRA_ENV="${HAS_EXTRA_ENV%$'\r'}"
@@ -716,7 +728,7 @@ if [ "$CURRENT_STEP" -eq 5 ]; then
   echo ""
 
   while true; do
-    if ! read -erp "👉 Are you ready to proceed with the automated installation? [Y/n/back]: " CONFIRM <&3; then
+    if ! _prompt_read CONFIRM "👉 Are you ready to proceed with the automated installation? [Y/n/back]: "; then
       echo ""
       log_warn "Input stream closed (EOF). Installation aborted."
       trap - EXIT INT TERM ERR
