@@ -92,7 +92,7 @@ cleanup_and_exit() {
   [ "$TRACK_SWAP_CREATED" = true ] && echo -e "  • Swapfile (2GB):         ${CYAN}/swapfile${NC}"
   echo ""
 
-  read -rp "👉 Do you want to clean up (rollback) these newly created resources? [y/N]: " ROLLBACK_CONFIRM <&3
+  read -erp "👉 Do you want to clean up (rollback) these newly created resources? [y/N]: " ROLLBACK_CONFIRM <&3
   ROLLBACK_CONFIRM="${ROLLBACK_CONFIRM:-N}"
 
   if [[ "$ROLLBACK_CONFIRM" =~ ^[Yy]$ ]]; then
@@ -216,10 +216,11 @@ _resolve_nav() {
   case "$_t" in
     back) _NAV_ACTION="back" ;;
     skip) _NAV_ACTION="skip" ;;
-    exit|quit|q)
+    exit|quit)
       echo ""
       log_warn "Setup cancelled by user (exit)."
-      cleanup_and_exit 0
+      trap - EXIT INT TERM ERR
+      exit 0
       ;;
     *) _NAV_ACTION="" ;;
   esac
@@ -252,7 +253,8 @@ REDIS_PORT=""
 REDIS_PASS=""
 EXTRA_ENV_CONTENT=""
 NEED_EXTRA_ENV=false
-# skip flags (set to true when user types 'skip' at the step banner)
+# skip flags (set to true when user types 'skip')
+SKIP_REPO=false
 SKIP_POSTGRES=false
 SKIP_REDIS=false
 
@@ -270,9 +272,10 @@ if [ "$CURRENT_STEP" -eq 1 ]; then
   echo ""
 
   while true; do
-    read -rp "👉 Enter Domain Name [${DOMAIN_NAME:-required}]: " RAW_DOMAIN <&3
+    read -erp "👉 Enter Domain Name [${DOMAIN_NAME:-required}]: " RAW_DOMAIN <&3
     _resolve_nav "$RAW_DOMAIN"
     [[ "$_NAV_ACTION" == "back" ]] && { log_warn "Already at step 1 — cannot go back further."; continue; }
+    [[ "$_NAV_ACTION" == "skip" ]] && { log_warn "Domain name is required and cannot be skipped."; continue; }
     RAW_DOMAIN="${RAW_DOMAIN:-$DOMAIN_NAME}"
     TMP=$(echo "$RAW_DOMAIN" | tr -d "[:space:]")
     TMP="${TMP#http://}"; TMP="${TMP#https://}"; TMP="${TMP%%/*}"
@@ -285,12 +288,14 @@ if [ "$CURRENT_STEP" -eq 1 ]; then
   print_info_field "Admin email address for automated Let's Encrypt SSL certificate issuance."
   print_hint_field "Used by Let's Encrypt for renewal reminders and urgent security notices."
   print_example_field "admin@yourdomain.com"
+  print_default_field "${SSL_EMAIL} (press Enter to accept default)"
   echo ""
 
   while true; do
-    read -rp "👉 Enter Admin Email for SSL [${SSL_EMAIL:-required}]: " _IN <&3
+    read -erp "👉 Enter Admin Email for SSL [default: ${SSL_EMAIL:-required}]: " _IN <&3
     _resolve_nav "$_IN"
     [[ "$_NAV_ACTION" == "back" ]] && { log_warn "Already at step 1 — cannot go back further."; continue; }
+    [[ "$_NAV_ACTION" == "skip" ]] && { log_warn "SSL email is required and cannot be skipped."; continue; }
     _IN="${_IN:-$SSL_EMAIL}"
     _IN=$(echo "$_IN" | tr -d "[:space:]")
     [[ -z "$_IN" || ! "$_IN" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] && {
@@ -308,30 +313,37 @@ fi
 # ==============================================================================
 if [ "$CURRENT_STEP" -eq 2 ]; then
   print_step_banner "2" "$TOTAL_STEPS" "GitHub Repository & Application Setup"
-  print_nav_hint
+  print_nav_hint_skip
   print_info_field "The Git repository URL for your Node.js / TypeScript application codebase."
-  print_hint_field "Public repos: https://github.com/username/project.git"
+  print_hint_field "Public repos:  https://github.com/username/project.git"
   print_hint_field "Private repos: https://<github_token>@github.com/username/project.git or SSH: git@github.com:username/project.git"
   print_example_field "https://github.com/your-org/backend-app.git"
   echo ""
 
+  SKIP_REPO=false
   while true; do
-    print_nav_hint_skip
-    read -rp "👉 Enter GitHub Repository URL [${GIT_REPO_URL:-required}]: " _IN <&3
-    _TRIM=$(echo "$_IN" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-    [[ "$_TRIM" == "back" ]] && { CURRENT_STEP=1; break; }
-    [[ "$_TRIM" == "skip" ]] && { SKIP_REPO=true; CURRENT_STEP=3; break; }
+    read -erp "👉 Enter GitHub Repository URL [${GIT_REPO_URL:-required}]: " _IN <&3
+    _resolve_nav "$_IN"
+    [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=1; break; }
+    [[ "$_NAV_ACTION" == "skip" ]] && {
+      SKIP_REPO=true
+      REPO_NAME="${REPO_NAME:-app}"
+      CLEAN_APP_NAME="${CLEAN_APP_NAME:-app}"
+      log_warn "Git clone skipped — you will still set App Directory & Port for Nginx/PM2."
+      break
+    }
     _IN="${_IN:-$GIT_REPO_URL}"
     _IN=$(echo "$_IN" | tr -d "[:space:]")
+    _IN="${_IN%/}"
     if [ -z "$_IN" ]; then
-      log_warn "GitHub repository URL cannot be empty!"
+      log_warn "GitHub repository URL cannot be empty! (or type 'skip' to skip cloning)"
       continue
     fi
-    # Validate URL structure (expects token auth or public URL)
-    if [[ "$_IN" =~ ^https://([^@]+)@github\.com/[^/]+/[^/]+\.git$ ]] || [[ "$_IN" =~ ^git@github\.com:[^/]+/[^/]+\.git$ ]] || [[ "$_IN" =~ ^https://github\.com/[^/]+/[^/]+\.git$ ]]; then
+    # Accept any valid https:// or git@ SSH repository URL (including tokens & nested paths)
+    if [[ "$_IN" =~ ^https?://[^/]+/.+ ]] || [[ "$_IN" =~ ^git@[^:]+:.+ ]]; then
       GIT_REPO_URL="$_IN"
     else
-      log_warn "Repository URL format looks invalid. Expected https://<token>@github.com/<org>/<repo>.git or git@github.com:<org>/<repo>.git"
+      log_warn "Repository URL format looks invalid. Expected https://... or git@host:path/repo.git"
       continue
     fi
     REPO_NAME=$(basename -s .git "$GIT_REPO_URL")
@@ -340,42 +352,47 @@ if [ "$CURRENT_STEP" -eq 2 ]; then
     echo -e "   ${GREEN}✓ Configured Repository:${NC} ${BOLD}$GIT_REPO_URL${NC}"
     break
   done
-  [ "$CURRENT_STEP" -eq 1 ] && continue
+  [ "$CURRENT_STEP" -ne 2 ] && continue
   echo ""
 
+  if [ "$SKIP_REPO" = false ]; then
     while true; do
-    print_nav_hint_skip
-    read -rp "👉 Enter Git Branch [default: ${GIT_BRANCH:-main}]: " _IN <&3
-    _TRIM=$(echo "$_IN" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-    [[ "$_TRIM" == "back" ]] && { CURRENT_STEP=1; break; }
-    [[ "$_TRIM" == "skip" ]] && { SKIP_REPO=true; CURRENT_STEP=3; break; }
-    GIT_BRANCH="${_IN:-${GIT_BRANCH:-main}}"
-    echo -e "   ${GREEN}✓ Configured Branch:${NC} ${BOLD}$GIT_BRANCH${NC}"
-    break
-  done
-  [ "$CURRENT_STEP" -eq 1 ] && continue
-  echo ""
+      read -erp "👉 Enter Git Branch [default: ${GIT_BRANCH:-main}]: " _IN <&3
+      _resolve_nav "$_IN"
+      [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=1; break; }
+      [[ "$_NAV_ACTION" == "skip" ]] && { SKIP_REPO=true; log_warn "Git clone skipped."; break; }
+      GIT_BRANCH="${_IN:-${GIT_BRANCH:-main}}"
+      echo -e "   ${GREEN}✓ Configured Branch:${NC} ${BOLD}$GIT_BRANCH${NC}"
+      break
+    done
+    [ "$CURRENT_STEP" -ne 2 ] && continue
+    echo ""
+  fi
 
   DEFAULT_APP_DIR="$USER_HOME/$REPO_NAME"
   _DEFAULT_DIR="${APP_DIR:-$DEFAULT_APP_DIR}"
-  print_info_field "Directory path on this server where the application will be cloned."
+  print_info_field "Directory path on this server where the application resides."
   print_default_field "$_DEFAULT_DIR (press Enter to accept default)"
   while true; do
-    read -rp "👉 Enter Installation Directory [default: $_DEFAULT_DIR]: " _IN <&3
-    [[ "$(echo "$_IN" | tr -d '[:space:]')" == "back" ]] && { CURRENT_STEP=1; break; }
+    read -erp "👉 Enter Installation Directory [default: $_DEFAULT_DIR]: " _IN <&3
+    _resolve_nav "$_IN"
+    [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=1; break; }
+    [[ "$_NAV_ACTION" == "skip" ]] && { log_warn "App directory is needed for .env/Nginx. Accepting default or enter a path."; continue; }
     APP_DIR="${_IN:-$_DEFAULT_DIR}"
     echo -e "   ${GREEN}✓ Configured Directory:${NC} ${BOLD}$APP_DIR${NC}"
     break
   done
-  [ "$CURRENT_STEP" -eq 1 ] && continue
+  [ "$CURRENT_STEP" -ne 2 ] && continue
   echo ""
 
   print_info_field "Internal port where your Node.js application listens (process.env.PORT)."
   print_hint_field "Nginx will receive external HTTPS traffic and proxy it to this internal port."
   print_default_field "${APP_PORT:-5000} (press Enter to accept default)"
   while true; do
-    read -rp "👉 Enter Node.js App Port [default: ${APP_PORT:-5000}]: " _IN <&3
-    [[ "$(echo "$_IN" | tr -d '[:space:]')" == "back" ]] && { CURRENT_STEP=1; break; }
+    read -erp "👉 Enter Node.js App Port [default: ${APP_PORT:-5000}]: " _IN <&3
+    _resolve_nav "$_IN"
+    [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=1; break; }
+    [[ "$_NAV_ACTION" == "skip" ]] && { log_warn "App port is needed for Nginx proxy. Accepting default or enter a port."; continue; }
     _IN="${_IN:-${APP_PORT:-5000}}"
     [[ ! "$_IN" =~ ^[0-9]+$ ]] || [ "$_IN" -lt 1 ] || [ "$_IN" -gt 65535 ] && {
       log_warn "Invalid port! Please enter a number between 1 and 65535."; continue; }
@@ -383,7 +400,7 @@ if [ "$CURRENT_STEP" -eq 2 ]; then
     echo -e "   ${GREEN}✓ Configured Port:${NC} ${BOLD}$APP_PORT${NC}"
     break
   done
-  [ "$CURRENT_STEP" -eq 1 ] && continue
+  [ "$CURRENT_STEP" -ne 2 ] && continue
 
   CURRENT_STEP=3
   continue
@@ -398,45 +415,24 @@ if [ "$CURRENT_STEP" -eq 3 ]; then
   print_info_field "The script will automatically install PostgreSQL and create this database & user."
   echo ""
 
-  # ── Skip check at step banner ────────────────────────────────────────────────
+  SKIP_POSTGRES=false
+
   while true; do
-    read -rp "👉 Press Enter to configure PostgreSQL, type 'skip' to skip, or 'back': " _NAV <&3
-    _NAV=$(echo "$_NAV" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-    if [[ "$_NAV" == "skip" ]]; then
+    read -erp "👉 Enter Database Name [${DB_NAME:-required}] (or 'skip'/'back'/'exit'): " _IN <&3
+    _resolve_nav "$_IN"
+    [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
+    [[ "$_NAV_ACTION" == "skip" ]] && {
       SKIP_POSTGRES=true
       log_warn "PostgreSQL step skipped. No database will be installed or configured."
       CURRENT_STEP=4; break
-    elif [[ "$_NAV" == "back" ]]; then
-      CURRENT_STEP=2; break
-    elif [[ -z "$_NAV" ]]; then
-      SKIP_POSTGRES=false; break
-    else
-      log_warn "Type Enter to continue, 'skip', or 'back'."; continue
-    fi
-  done
-  [ "$CURRENT_STEP" -ne 3 ] && continue
-
-  DEFAULT_DB="${CLEAN_APP_NAME}_db"
-  DEFAULT_USER="${CLEAN_APP_NAME}_user"
-
-  while true; do
-    while true; do
-    read -rp "👉 Enter Database Name (required): " _IN <&3
-    _TRIM=$(echo "$_IN" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-    [[ "$_TRIM" == "back" ]] && { CURRENT_STEP=2; break; }
-    [[ "$_TRIM" == "skip" ]] && { SKIP_POSTGRES=true; CURRENT_STEP=4; break; }
+    }
+    _IN="${_IN:-$DB_NAME}"
+    _IN=$(echo "$_IN" | tr -d "[:space:]")
     if [ -z "$_IN" ]; then
-        log_warn "Database name cannot be empty. Please provide a name."
-        continue
+      log_warn "Database name cannot be empty. Please provide a name (or type 'skip')."
+      continue
     fi
     DB_NAME="$_IN"
-    echo -e "   ${GREEN}✓ Database Name:${NC} ${BOLD}$DB_NAME${NC}"
-    break
-done
-    _TRIM=$(echo "$_IN" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-    [[ "$_TRIM" == "back" ]] && { CURRENT_STEP=2; break; }
-    [[ "$_TRIM" == "skip" ]] && { SKIP_POSTGRES=true; CURRENT_STEP=4; break; }
-    DB_NAME="${_IN:-${DB_NAME:-$DEFAULT_DB}}"
     echo -e "   ${GREEN}✓ Database Name:${NC} ${BOLD}$DB_NAME${NC}"
     break
   done
@@ -444,23 +440,21 @@ done
   echo ""
 
   while true; do
-    while true; do
-    read -rp "👉 Enter Database Username (required): " _IN <&3
-    _TRIM=$(echo "$_IN" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-    [[ "$_TRIM" == "back" ]] && { CURRENT_STEP=2; break; }
-    [[ "$_TRIM" == "skip" ]] && { SKIP_POSTGRES=true; CURRENT_STEP=4; break; }
+    read -erp "👉 Enter Database Username [${DB_USER:-required}] (or 'skip'/'back'/'exit'): " _IN <&3
+    _resolve_nav "$_IN"
+    [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
+    [[ "$_NAV_ACTION" == "skip" ]] && {
+      SKIP_POSTGRES=true
+      log_warn "PostgreSQL step skipped. No database will be installed or configured."
+      CURRENT_STEP=4; break
+    }
+    _IN="${_IN:-$DB_USER}"
+    _IN=$(echo "$_IN" | tr -d "[:space:]")
     if [ -z "$_IN" ]; then
-        log_warn "Database username cannot be empty. Please provide a username."
-        continue
+      log_warn "Database username cannot be empty. Please provide a username (or type 'skip')."
+      continue
     fi
     DB_USER="$_IN"
-    echo -e "   ${GREEN}✓ Database User:${NC} ${BOLD}$DB_USER${NC}"
-    break
-done
-    _TRIM=$(echo "$_IN" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-    [[ "$_TRIM" == "back" ]] && { CURRENT_STEP=2; break; }
-    [[ "$_TRIM" == "skip" ]] && { SKIP_POSTGRES=true; CURRENT_STEP=4; break; }
-    DB_USER="${_IN:-${DB_USER:-$DEFAULT_USER}}"
     echo -e "   ${GREEN}✓ Database User:${NC} ${BOLD}$DB_USER${NC}"
     break
   done
@@ -470,10 +464,14 @@ done
   print_info_field "Password for this PostgreSQL user."
   print_hint_field "Type a custom password, or press Enter to auto-generate a secure random 16-char password."
   while true; do
-    read -rp "👉 Enter Database Password (press Enter to auto-generate) [back/skip]: " _IN <&3
-    _TRIM=$(echo "$_IN" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-    [[ "$_TRIM" == "back" ]] && { CURRENT_STEP=2; break; }
-    [[ "$_TRIM" == "skip" ]] && { SKIP_POSTGRES=true; CURRENT_STEP=4; break; }
+    read -erp "👉 Enter Database Password (press Enter to auto-generate) [back/skip]: " _IN <&3
+    _resolve_nav "$_IN"
+    [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
+    [[ "$_NAV_ACTION" == "skip" ]] && {
+      SKIP_POSTGRES=true
+      log_warn "PostgreSQL step skipped."
+      CURRENT_STEP=4; break
+    }
     if [ -z "$_IN" ]; then
       DB_PASS=$(openssl rand -base64 16 | tr -dc 'a-zA-Z0-9' | head -c 16)
       log_info "Auto-generated Database Password: ${GREEN}${BOLD}${DB_PASS}${NC}"
@@ -490,29 +488,50 @@ done
   print_hint_field "Opens PostgreSQL port 5432 in firewall and updates pg_hba.conf."
   print_default_field "${ALLOW_PG_REMOTE:-Y} (press Enter to allow, or 'n' to keep localhost-only)"
   while true; do
-    read -rp "👉 Enable remote PostgreSQL access? [Y/n/back/skip]: " _IN <&3
-    _TRIM=$(echo "$_IN" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-    [[ "$_TRIM" == "back" ]] && { CURRENT_STEP=2; break; }
-    [[ "$_TRIM" == "skip" ]] && { SKIP_POSTGRES=true; CURRENT_STEP=4; break; }
-    ALLOW_PG_REMOTE="${_IN:-${ALLOW_PG_REMOTE:-Y}}"
-    break
+    read -erp "👉 Enable remote PostgreSQL access? [Y/n/back/skip]: " _IN <&3
+    _resolve_nav "$_IN"
+    [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
+    [[ "$_NAV_ACTION" == "skip" ]] && {
+      SKIP_POSTGRES=true
+      log_warn "PostgreSQL step skipped."
+      CURRENT_STEP=4; break
+    }
+    _IN="${_IN:-${ALLOW_PG_REMOTE:-Y}}"
+    if [[ "$_IN" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+      ALLOW_PG_REMOTE="Y"; break
+    elif [[ "$_IN" =~ ^[Nn]([Oo])?$ ]]; then
+      ALLOW_PG_REMOTE="N"; break
+    else
+      log_warn "Please enter 'y' or 'n' (or 'back' / 'skip')."
+    fi
   done
   [ "$CURRENT_STEP" -ne 3 ] && continue
 
   PG_CLIENT_IP="0.0.0.0/0"
   SPECIFIC_IP=""
-  if [[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]]; then
+  if [ "$SKIP_POSTGRES" = false ] && [[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]]; then
     print_info_field "IP Whitelist for remote database access."
     print_hint_field "For high security, enter your computer's public IP (from https://ipinfo.io/ip)."
     print_hint_field "Press Enter to allow connections from any IP address (0.0.0.0/0)."
-    read -rp "👉 Enter your Local Public IP [press Enter for 0.0.0.0/0]: " SPECIFIC_IP <&3
-    SPECIFIC_IP=$(echo "$SPECIFIC_IP" | tr -d "[:space:]")
-    if [ -n "$SPECIFIC_IP" ]; then
-      PG_CLIENT_IP="${SPECIFIC_IP}/32"
-      echo -e "   ${GREEN}✓ Remote access allowed only from:${NC} ${BOLD}$PG_CLIENT_IP${NC}"
-    else
-      echo -e "   ${GREEN}✓ Remote access allowed from anywhere:${NC} ${BOLD}0.0.0.0/0${NC}"
-    fi
+    while true; do
+      read -erp "👉 Enter your Local Public IP [press Enter for 0.0.0.0/0]: " _IN <&3
+      _resolve_nav "$_IN"
+      [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
+      [[ "$_NAV_ACTION" == "skip" ]] && {
+        SKIP_POSTGRES=true
+        log_warn "PostgreSQL step skipped."
+        CURRENT_STEP=4; break
+      }
+      SPECIFIC_IP=$(echo "$_IN" | tr -d "[:space:]")
+      if [ -n "$SPECIFIC_IP" ]; then
+        PG_CLIENT_IP="${SPECIFIC_IP}/32"
+        echo -e "   ${GREEN}✓ Remote access allowed only from:${NC} ${BOLD}$PG_CLIENT_IP${NC}"
+      else
+        echo -e "   ${GREEN}✓ Remote access allowed from anywhere:${NC} ${BOLD}0.0.0.0/0${NC}"
+      fi
+      break
+    done
+    [ "$CURRENT_STEP" -ne 3 ] && continue
   else
     echo -e "   ${YELLOW}✓ Remote access disabled (PostgreSQL will only be accessible locally).${NC}"
   fi
@@ -530,30 +549,18 @@ if [ "$CURRENT_STEP" -eq 4 ]; then
   print_info_field "In-memory key-value cache and background job queue store (BullMQ, Redis client)."
   echo ""
 
-  # ── Skip check at step banner ────────────────────────────────────────────────
+  SKIP_REDIS=false
+
+  print_default_field "${REDIS_PORT:-6379} (press Enter to accept default, or type 'skip' to skip Redis)"
   while true; do
-    read -rp "👉 Press Enter to configure Redis, type 'skip' to skip, or 'back': " _NAV <&3
-    _NAV=$(echo "$_NAV" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-    if [[ "$_NAV" == "skip" ]]; then
+    read -erp "👉 Enter Redis Port [default: ${REDIS_PORT:-6379}]: " _IN <&3
+    _resolve_nav "$_IN"
+    [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=3; break; }
+    [[ "$_NAV_ACTION" == "skip" ]] && {
       SKIP_REDIS=true
       log_warn "Redis step skipped. Redis will not be installed or configured."
       CURRENT_STEP=5; break
-    elif [[ "$_NAV" == "back" ]]; then
-      CURRENT_STEP=3; break
-    elif [[ -z "$_NAV" ]]; then
-      SKIP_REDIS=false; break
-    else
-      log_warn "Type Enter to continue, 'skip', or 'back'."; continue
-    fi
-  done
-  [ "$CURRENT_STEP" -ne 4 ] && continue
-
-  print_default_field "${REDIS_PORT:-6379} (press Enter to accept default)"
-  while true; do
-    read -rp "👉 Enter Redis Port [default: ${REDIS_PORT:-6379}]: " _IN <&3
-    _TRIM=$(echo "$_IN" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-    [[ "$_TRIM" == "back" ]] && { CURRENT_STEP=3; break; }
-    [[ "$_TRIM" == "skip" ]] && { SKIP_REDIS=true; CURRENT_STEP=5; break; }
+    }
     _IN="${_IN:-${REDIS_PORT:-6379}}"
     [[ ! "$_IN" =~ ^[0-9]+$ ]] || [ "$_IN" -lt 1 ] || [ "$_IN" -gt 65535 ] && {
       log_warn "Invalid port! Please enter a number between 1 and 65535."; continue; }
@@ -568,10 +575,14 @@ if [ "$CURRENT_STEP" -eq 4 ]; then
   print_hint_field "Redis is bound to localhost (127.0.0.1) only, so a password is optional."
   print_default_field "None (press Enter for no password)"
   while true; do
-    read -rp "👉 Enter Redis Password (optional, press Enter for none) [back/skip]: " _IN <&3
-    _TRIM=$(echo "$_IN" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
-    [[ "$_TRIM" == "back" ]] && { CURRENT_STEP=3; break; }
-    [[ "$_TRIM" == "skip" ]] && { SKIP_REDIS=true; CURRENT_STEP=5; break; }
+    read -erp "👉 Enter Redis Password (optional, press Enter for none) [back/skip]: " _IN <&3
+    _resolve_nav "$_IN"
+    [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=3; break; }
+    [[ "$_NAV_ACTION" == "skip" ]] && {
+      SKIP_REDIS=true
+      log_warn "Redis step skipped."
+      CURRENT_STEP=5; break
+    }
     REDIS_PASS="$_IN"
     if [ -n "$REDIS_PASS" ]; then
       echo -e "   ${GREEN}✓ Redis password configured.${NC}"
@@ -598,13 +609,17 @@ if [ "$CURRENT_STEP" -eq 5 ]; then
   echo -e "  ┌────────────────────────────────────────────────────────────────────────┐"
   echo -e "  │ ${CYAN}PORT${NC}=${GREEN}$APP_PORT${NC}"
   echo -e "  │ ${CYAN}NODE_ENV${NC}=${GREEN}\"PROD\"${NC}"
-  echo -e "  │ ${CYAN}DB_HOST${NC}=${GREEN}\"localhost\"${NC}"
-  echo -e "  │ ${CYAN}DB_PORT${NC}=${GREEN}5432${NC}"
-  echo -e "  │ ${CYAN}DB_NAME${NC}=${GREEN}\"$DB_NAME\"${NC}"
-  echo -e "  │ ${CYAN}DB_USER${NC}=${GREEN}\"$DB_USER\"${NC}"
-  echo -e "  │ ${CYAN}DB_PASS${NC}=${GREEN}\"$DB_PASS\"${NC}"
-  echo -e "  │ ${CYAN}REDIS_HOST${NC}=${GREEN}\"127.0.0.1\"${NC}"
-  echo -e "  │ ${CYAN}REDIS_PORT${NC}=${GREEN}\"$REDIS_PORT\"${NC}"
+  if [ "$SKIP_POSTGRES" = false ]; then
+    echo -e "  │ ${CYAN}DB_HOST${NC}=${GREEN}\"localhost\"${NC}"
+    echo -e "  │ ${CYAN}DB_PORT${NC}=${GREEN}5432${NC}"
+    echo -e "  │ ${CYAN}DB_NAME${NC}=${GREEN}\"$DB_NAME\"${NC}"
+    echo -e "  │ ${CYAN}DB_USER${NC}=${GREEN}\"$DB_USER\"${NC}"
+    echo -e "  │ ${CYAN}DB_PASS${NC}=${GREEN}\"$DB_PASS\"${NC}"
+  fi
+  if [ "$SKIP_REDIS" = false ]; then
+    echo -e "  │ ${CYAN}REDIS_HOST${NC}=${GREEN}\"127.0.0.1\"${NC}"
+    echo -e "  │ ${CYAN}REDIS_PORT${NC}=${GREEN}\"$REDIS_PORT\"${NC}"
+  fi
   echo -e "  └────────────────────────────────────────────────────────────────────────┘"
   echo ""
   print_hint_field "You can paste additional environment variables (JWT_SECRET, API_KEYS, etc.)"
@@ -617,7 +632,7 @@ if [ "$CURRENT_STEP" -eq 5 ]; then
   _BACK_FROM_ENV=false
 
   while true; do
-    if ! read -rp "👉 Do you want to paste additional .env variables now? [y/N/back]: " HAS_EXTRA_ENV <&3; then
+    if ! read -erp "👉 Do you want to paste additional .env variables now? [y/N/back/exit]: " HAS_EXTRA_ENV <&3; then
       HAS_EXTRA_ENV="n"
     fi
     HAS_EXTRA_ENV="${HAS_EXTRA_ENV%$'\r'}"
@@ -626,7 +641,8 @@ if [ "$CURRENT_STEP" -eq 5 ]; then
     HAS_EXTRA_ENV_TRIMMED="${HAS_EXTRA_ENV#"${HAS_EXTRA_ENV%%[![:space:]]*}"}"
     HAS_EXTRA_ENV_TRIMMED="${HAS_EXTRA_ENV_TRIMMED%"${HAS_EXTRA_ENV_TRIMMED##*[![:space:]]}"}"
 
-    if [[ "$HAS_EXTRA_ENV_TRIMMED" == "back" ]]; then
+    _resolve_nav "$HAS_EXTRA_ENV_TRIMMED"
+    if [[ "$_NAV_ACTION" == "back" ]]; then
       CURRENT_STEP=4; _BACK_FROM_ENV=true; break
     elif [[ "$HAS_EXTRA_ENV_TRIMMED" =~ ^[Yy]$ ]]; then
       NEED_EXTRA_ENV=true; break
@@ -637,7 +653,7 @@ if [ "$CURRENT_STEP" -eq 5 ]; then
       EXTRA_ENV_CONTENT+="$HAS_EXTRA_ENV"$'\n'
       NEED_EXTRA_ENV=true; break
     else
-      log_warn "Invalid choice '$HAS_EXTRA_ENV_TRIMMED'. Enter 'y', 'n', or 'back'."
+      log_warn "Invalid choice '$HAS_EXTRA_ENV_TRIMMED'. Enter 'y', 'n', 'back', or 'exit'."
     fi
   done
   [ "$_BACK_FROM_ENV" = true ] && continue
@@ -670,39 +686,54 @@ if [ "$CURRENT_STEP" -eq 5 ]; then
   echo -e "${CYAN}${BOLD}======================================================================${NC}"
   echo -e "  ${BOLD}🌐 Domain URL:${NC}            ${GREEN}https://$DOMAIN_NAME${NC}"
   echo -e "  ${BOLD}🔒 SSL Admin Email:${NC}       ${GREEN}$SSL_EMAIL${NC}"
-  echo -e "  ${BOLD}📦 Git Repository:${NC}        ${GREEN}$GIT_REPO_URL${NC} (Branch: ${GREEN}$GIT_BRANCH${NC})"
+  if [ "$SKIP_REPO" = true ]; then
+    echo -e "  ${BOLD}📦 Git Repository:${NC}        ${YELLOW}SKIPPED${NC}"
+  else
+    echo -e "  ${BOLD}📦 Git Repository:${NC}        ${GREEN}$GIT_REPO_URL${NC} (Branch: ${GREEN}$GIT_BRANCH${NC})"
+  fi
   echo -e "  ${BOLD}📁 Installation Dir:${NC}      ${GREEN}$APP_DIR${NC}"
   echo -e "  ${BOLD}🔌 Node.js Internal Port:${NC} ${GREEN}$APP_PORT${NC} (Nginx proxies 80/443 -> $APP_PORT)"
-  echo -e "  ${BOLD}🗄️ PostgreSQL Database:${NC}   ${GREEN}$DB_NAME${NC}"
-  echo -e "  ${BOLD}👤 PostgreSQL User:${NC}       ${GREEN}$DB_USER${NC}"
-  echo -e "  ${BOLD}🔑 PostgreSQL Password:${NC}   ${YELLOW}$DB_PASS${NC}"
-  echo -e "  ${BOLD}🌍 PostgreSQL Remote:${NC}     ${GREEN}${ALLOW_PG_REMOTE:-Y}${NC} (Allowed: ${GREEN}$PG_CLIENT_IP${NC})"
-  echo -e "  ${BOLD}⚡ Redis Port:${NC}            ${GREEN}$REDIS_PORT${NC}$([ -n "$REDIS_PASS" ] && echo " (Password protected)" || echo " (No password)")"
-  if [ -n "$EXTRA_ENV_CONTENT" ]; then
-    echo -e "  ${BOLD}📄 .env Configuration:${NC}    ${GREEN}Default DB/Redis variables + custom variables${NC}"
+  if [ "$SKIP_POSTGRES" = true ]; then
+    echo -e "  ${BOLD}🗄️ PostgreSQL:${NC}            ${YELLOW}SKIPPED${NC}"
   else
-    echo -e "  ${BOLD}📄 .env Configuration:${NC}    ${GREEN}Default DB/Redis variables generated${NC}"
+    echo -e "  ${BOLD}🗄️ PostgreSQL Database:${NC}   ${GREEN}$DB_NAME${NC}"
+    echo -e "  ${BOLD}👤 PostgreSQL User:${NC}       ${GREEN}$DB_USER${NC}"
+    echo -e "  ${BOLD}🔑 PostgreSQL Password:${NC}   ${YELLOW}$DB_PASS${NC}"
+    echo -e "  ${BOLD}🌍 PostgreSQL Remote:${NC}     ${GREEN}${ALLOW_PG_REMOTE:-Y}${NC} (Allowed: ${GREEN}$PG_CLIENT_IP${NC})"
+  fi
+  if [ "$SKIP_REDIS" = true ]; then
+    echo -e "  ${BOLD}⚡ Redis:${NC}                 ${YELLOW}SKIPPED${NC}"
+  else
+    echo -e "  ${BOLD}⚡ Redis Port:${NC}            ${GREEN}$REDIS_PORT${NC}$([ -n "$REDIS_PASS" ] && echo " (Password protected)" || echo " (No password)")"
+  fi
+  if [ -n "$EXTRA_ENV_CONTENT" ]; then
+    echo -e "  ${BOLD}📄 .env Configuration:${NC}    ${GREEN}System variables + custom variables${NC}"
+  else
+    echo -e "  ${BOLD}📄 .env Configuration:${NC}    ${GREEN}System variables generated${NC}"
   fi
   echo -e "${CYAN}${BOLD}======================================================================${NC}"
-  echo -e "  ${YELLOW}${BOLD}▸ Tip:${NC} Type ${CYAN}back${NC} to return to Step 5, or ${CYAN}n${NC} to abort."
+  echo -e "  ${YELLOW}${BOLD}▸ Tip:${NC} Type ${CYAN}back${NC} to return to Step 5, or ${CYAN}n${NC} / ${CYAN}exit${NC} to abort."
   echo ""
 
   while true; do
-    if ! read -rp "👉 Are you ready to proceed with the automated installation? [Y/n/back]: " CONFIRM <&3; then
+    if ! read -erp "👉 Are you ready to proceed with the automated installation? [Y/n/back]: " CONFIRM <&3; then
       echo ""
       log_warn "Input stream closed (EOF). Installation aborted."
+      trap - EXIT INT TERM ERR
       exit 0
     fi
     CONFIRM="${CONFIRM%$'\r'}"
     CONFIRM=$(echo "$CONFIRM" | tr -d '[:space:]')
+    _resolve_nav "$CONFIRM"
     CONFIRM="${CONFIRM:-Y}"
-    if [[ "$CONFIRM" == "back" ]]; then
+    if [[ "$_NAV_ACTION" == "back" ]]; then
       CURRENT_STEP=5; break
     elif [[ "$CONFIRM" =~ ^[Yy]$ ]]; then
       CURRENT_STEP=$(( TOTAL_STEPS + 1 ))   # exit the config loop
       break
     elif [[ "$CONFIRM" =~ ^[Nn]$ ]]; then
       log_warn "Installation aborted by user."
+      trap - EXIT INT TERM ERR
       exit 0
     else
       log_warn "Invalid input '$CONFIRM'. Please enter 'y' to proceed, 'n' to abort, or 'back'."
@@ -792,104 +823,127 @@ log_success "PM2 latest installed and systemd startup configured."
 # ==============================================================================
 # STEP 5: INSTALL & CONFIGURE POSTGRESQL (OFFICIAL REPOSITORY)
 # ==============================================================================
-log_info "Step 4/8: Setting up official PostgreSQL repository for latest stable release..."
-curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/postgresql-keyring.gpg --yes
-echo "deb [signed-by=/usr/share/keyrings/postgresql-keyring.gpg] http://apt.postgresql.org/pub/repos/apt ${OS_CODENAME}-pgdg main" > /etc/apt/sources.list.d/pgdg.list
-apt-get update -y
-apt-get install -y postgresql postgresql-contrib
+if [ "$SKIP_POSTGRES" = true ]; then
+  log_warn "Step 4/8: PostgreSQL installation skipped by user."
+else
+  log_info "Step 4/8: Setting up official PostgreSQL repository for latest stable release..."
+  curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/postgresql-keyring.gpg --yes
+  echo "deb [signed-by=/usr/share/keyrings/postgresql-keyring.gpg] http://apt.postgresql.org/pub/repos/apt ${OS_CODENAME}-pgdg main" > /etc/apt/sources.list.d/pgdg.list
+  apt-get update -y
+  apt-get install -y postgresql postgresql-contrib
 
-systemctl enable postgresql
-systemctl start postgresql
+  systemctl enable postgresql
+  systemctl start postgresql
 
-PG_VERSION=$(sudo -u postgres psql -t -c "SELECT version();" | head -n 1 | awk '{print $1, $2}')
-log_success "Installed PostgreSQL: $PG_VERSION"
+  PG_VERSION=$(sudo -u postgres psql -t -c "SELECT version();" | head -n 1 | awk '{print $1, $2}')
+  log_success "Installed PostgreSQL: $PG_VERSION"
 
-# Create Database and User
-sudo -u postgres psql -tc "SELECT 1 FROM pg_roles WHERE rolname = '$DB_USER'" | grep -q 1 || {
-  sudo -u postgres psql -c "CREATE USER \"$DB_USER\" WITH PASSWORD '$DB_PASS';"
-  TRACK_PG_USER_CREATED=true
-}
+  # Escape single quotes in password for SQL
+  DB_PASS_SQL="${DB_PASS//\'/\'\'}"
 
-sudo -u postgres psql -c "ALTER USER \"$DB_USER\" WITH PASSWORD '$DB_PASS';"
+  # Create Database and User
+  sudo -u postgres psql -tc "SELECT 1 FROM pg_roles WHERE rolname = '$DB_USER'" | grep -q 1 || {
+    sudo -u postgres psql -c "CREATE USER \"$DB_USER\" WITH PASSWORD '$DB_PASS_SQL';"
+    TRACK_PG_USER_CREATED=true
+  }
 
-sudo -u postgres psql -tc "SELECT 1 FROM pg_database WHERE datname = '$DB_NAME'" | grep -q 1 || {
-  sudo -u postgres psql -c "CREATE DATABASE \"$DB_NAME\" OWNER \"$DB_USER\";"
-  TRACK_PG_DB_CREATED=true
-}
+  sudo -u postgres psql -c "ALTER USER \"$DB_USER\" WITH PASSWORD '$DB_PASS_SQL';"
 
-sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE \"$DB_NAME\" TO \"$DB_USER\";"
-sudo -u postgres psql -d "$DB_NAME" -c "GRANT ALL ON SCHEMA public TO \"$DB_USER\";" || true
+  sudo -u postgres psql -tc "SELECT 1 FROM pg_database WHERE datname = '$DB_NAME'" | grep -q 1 || {
+    sudo -u postgres psql -c "CREATE DATABASE \"$DB_NAME\" OWNER \"$DB_USER\";"
+    TRACK_PG_DB_CREATED=true
+  }
 
-log_success "PostgreSQL database '$DB_NAME' and user '$DB_USER' configured successfully."
+  sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE \"$DB_NAME\" TO \"$DB_USER\";"
+  sudo -u postgres psql -d "$DB_NAME" -c "GRANT ALL ON SCHEMA public TO \"$DB_USER\";" || true
 
-# Configure remote access (DBeaver / pgAdmin / TablePlus from local PC)
-if [[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]]; then
-  log_info "Configuring PostgreSQL to allow remote connections from $PG_CLIENT_IP..."
-  PG_CONF=$(sudo -u postgres psql -t -P format=unaligned -c "SHOW config_file;")
-  PG_HBA=$(sudo -u postgres psql -t -P format=unaligned -c "SHOW hba_file;")
+  log_success "PostgreSQL database '$DB_NAME' and user '$DB_USER' configured successfully."
 
-  # Listen on all addresses
-  if grep -q "^#listen_addresses" "$PG_CONF"; then
-    sed -i "s/^#listen_addresses = .*/listen_addresses = '*'/" "$PG_CONF"
-  elif grep -q "^listen_addresses" "$PG_CONF"; then
-    sed -i "s/^listen_addresses = .*/listen_addresses = '*'/" "$PG_CONF"
-  else
-    echo "listen_addresses = '*'" >> "$PG_CONF"
+  # Configure remote access (DBeaver / pgAdmin / TablePlus from local PC)
+  if [ "$SKIP_POSTGRES" = false ] && [[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]]; then
+    log_info "Configuring PostgreSQL to allow remote connections from $PG_CLIENT_IP..."
+    PG_CONF=$(sudo -u postgres psql -t -P format=unaligned -c "SHOW config_file;")
+    PG_HBA=$(sudo -u postgres psql -t -P format=unaligned -c "SHOW hba_file;")
+
+    # Listen on all addresses
+    if grep -q "^#listen_addresses" "$PG_CONF"; then
+      sed -i "s/^#listen_addresses = .*/listen_addresses = '*'/" "$PG_CONF"
+    elif grep -q "^listen_addresses" "$PG_CONF"; then
+      sed -i "s/^listen_addresses = .*/listen_addresses = '*'/" "$PG_CONF"
+    else
+      echo "listen_addresses = '*'" >> "$PG_CONF"
+    fi
+
+    # Add client auth rule in pg_hba.conf
+    if ! grep -q "host.*all.*all.*$PG_CLIENT_IP" "$PG_HBA"; then
+      echo "host    all             all             $PG_CLIENT_IP            scram-sha-256" >> "$PG_HBA"
+    fi
+
+    systemctl restart postgresql
+    log_success "PostgreSQL configured to accept remote connections on port 5432."
   fi
-
-  # Add client auth rule in pg_hba.conf
-  if ! grep -q "host.*all.*all.*$PG_CLIENT_IP" "$PG_HBA"; then
-    echo "host    all             all             $PG_CLIENT_IP            scram-sha-256" >> "$PG_HBA"
-  fi
-
-  systemctl restart postgresql
-  log_success "PostgreSQL configured to accept remote connections on port 5432."
 fi
 
 # ==============================================================================
 # STEP 6: INSTALL & CONFIGURE REDIS (OFFICIAL REPOSITORY)
 # ==============================================================================
-log_info "Step 5/8: Setting up official Redis repository for latest stable release..."
-curl -fsSL https://packages.redis.io/gpg | gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg --yes
-echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb ${OS_CODENAME} main" > /etc/apt/sources.list.d/redis.list
-apt-get update -y
-apt-get install -y redis-server redis-tools || apt-get install -y redis redis-tools
+if [ "$SKIP_REDIS" = true ]; then
+  log_warn "Step 5/8: Redis installation skipped by user."
+else
+  log_info "Step 5/8: Setting up official Redis repository for latest stable release..."
+  curl -fsSL https://packages.redis.io/gpg | gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg --yes
+  echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb ${OS_CODENAME} main" > /etc/apt/sources.list.d/redis.list
+  apt-get update -y
+  apt-get install -y redis-server redis-tools || apt-get install -y redis redis-tools
 
-# Set supervised systemd in redis.conf
-if [ -f "/etc/redis/redis.conf" ]; then
-  sed -i 's/^supervised no/supervised systemd/' /etc/redis/redis.conf
-  sed -i "s/^port .*/port $REDIS_PORT/" /etc/redis/redis.conf
+  # Set supervised systemd in redis.conf
+  if [ -f "/etc/redis/redis.conf" ]; then
+    sed -i 's/^supervised no/supervised systemd/' /etc/redis/redis.conf
+    sed -i "s/^port .*/port $REDIS_PORT/" /etc/redis/redis.conf
 
-  if [ -n "$REDIS_PASS" ]; then
-    if grep -q "^# requirepass" /etc/redis/redis.conf; then
-      sed -i "s/^# requirepass .*/requirepass $REDIS_PASS/" /etc/redis/redis.conf
-    elif grep -q "^requirepass" /etc/redis/redis.conf; then
-      sed -i "s/^requirepass .*/requirepass $REDIS_PASS/" /etc/redis/redis.conf
-    else
-      echo "requirepass $REDIS_PASS" >> /etc/redis/redis.conf
+    if [ -n "$REDIS_PASS" ]; then
+      if grep -q "^# requirepass" /etc/redis/redis.conf; then
+        sed -i "s/^# requirepass .*/requirepass $REDIS_PASS/" /etc/redis/redis.conf
+      elif grep -q "^requirepass" /etc/redis/redis.conf; then
+        sed -i "s/^requirepass .*/requirepass $REDIS_PASS/" /etc/redis/redis.conf
+      else
+        echo "requirepass $REDIS_PASS" >> /etc/redis/redis.conf
+      fi
     fi
   fi
-fi
 
-systemctl enable redis-server 2>/dev/null || systemctl enable redis 2>/dev/null || true
-systemctl restart redis-server 2>/dev/null || systemctl restart redis 2>/dev/null || true
-REDIS_VERSION=$(redis-server --version 2>/dev/null | awk '{print $3}' || echo "latest")
-log_success "Installed Redis ($REDIS_VERSION) running on port $REDIS_PORT."
+  systemctl enable redis-server 2>/dev/null || systemctl enable redis 2>/dev/null || true
+  systemctl restart redis-server 2>/dev/null || systemctl restart redis 2>/dev/null || true
+  REDIS_VERSION=$(redis-server --version 2>/dev/null | awk '{print $3}' || echo "latest")
+  log_success "Installed Redis ($REDIS_VERSION) running on port $REDIS_PORT."
+fi
 
 # ==============================================================================
 # STEP 7: CLONE REPO, CONFIGURE .ENV, BUILD & LAUNCH PM2
 # ==============================================================================
 log_info "Step 6/8: Setting up application codebase..."
 
-if [ ! -d "$APP_DIR" ]; then
+if [ "$SKIP_REPO" = true ]; then
+  log_warn "Git repository cloning skipped by user."
+  if [ ! -d "$APP_DIR" ]; then
+    mkdir -p "$APP_DIR"
+    chown "$CURRENT_USER:$CURRENT_USER" "$APP_DIR"
+    TRACK_APP_DIR_CREATED=true
+  fi
+elif [ ! -d "$APP_DIR" ]; then
+  mkdir -p "$(dirname "$APP_DIR")"
+  chown "$CURRENT_USER:$CURRENT_USER" "$(dirname "$APP_DIR")"
   log_info "Cloning repository $GIT_REPO_URL ($GIT_BRANCH)..."
   # Use token from environment if set; otherwise fall back to embedded URL
-  if [ -n "$GITHUB_TOKEN" ]; then
-    # Build a temporary credential file for Git
+  if [ -n "${GITHUB_TOKEN:-}" ] && [[ "$GIT_REPO_URL" == https://* ]]; then
+    CLEAN_GIT_URL="$GIT_REPO_URL"
+    if [[ "$GIT_REPO_URL" == https://*@* ]]; then
+      CLEAN_GIT_URL="https://${GIT_REPO_URL#*@}"
+    fi
     CRED_FILE="/tmp/git-cred-${RANDOM}"
     echo "https://$GITHUB_TOKEN:@github.com" > "$CRED_FILE"
     chmod 600 "$CRED_FILE"
-    sudo -u "$CURRENT_USER" git -c credential.helper="store --file=$CRED_FILE" clone -b "$GIT_BRANCH" "${GIT_REPO_URL%%@*}" "$APP_DIR" <&3
+    sudo -u "$CURRENT_USER" git -c credential.helper="store --file=$CRED_FILE" clone -b "$GIT_BRANCH" "$CLEAN_GIT_URL" "$APP_DIR" <&3
     GIT_CLONE_STATUS=$?
     rm -f "$CRED_FILE"
   else
@@ -897,7 +951,7 @@ if [ ! -d "$APP_DIR" ]; then
     GIT_CLONE_STATUS=$?
   fi
   if [ $GIT_CLONE_STATUS -ne 0 ]; then
-    log_error "Failed to clone repository. Verify the URL and token."
+    log_error "Failed to clone repository. Verify the URL, branch ('$GIT_BRANCH'), and token."
     exit 1
   fi
   TRACK_APP_DIR_CREATED=true
@@ -916,6 +970,10 @@ cat > "$APP_DIR/.env" <<ENVEOF
 # Application Configuration
 PORT=$APP_PORT
 NODE_ENV="PROD"
+ENVEOF
+
+if [ "$SKIP_POSTGRES" = false ]; then
+  cat >> "$APP_DIR/.env" <<ENVEOF
 
 # PostgreSQL Database Configuration
 DB_HOST="localhost"
@@ -923,12 +981,18 @@ DB_PORT=5432
 DB_NAME="$DB_NAME"
 DB_USER="$DB_USER"
 DB_PASS="$DB_PASS"
+ENVEOF
+fi
+
+if [ "$SKIP_REDIS" = false ]; then
+  cat >> "$APP_DIR/.env" <<ENVEOF
 
 # Redis Configuration
 REDIS_HOST="127.0.0.1"
 REDIS_PORT="$REDIS_PORT"
 $([ -n "$REDIS_PASS" ] && echo "REDIS_PASSWORD=\"$REDIS_PASS\"" || echo "# REDIS_PASSWORD=")
 ENVEOF
+fi
 
 if [ -n "$EXTRA_ENV_CONTENT" ]; then
   printf '\n# Additional Environment Variables\n%s' "$EXTRA_ENV_CONTENT" >> "$APP_DIR/.env"
@@ -937,12 +1001,12 @@ chmod 600 "$APP_DIR/.env"
 chown "$CURRENT_USER:$CURRENT_USER" "$APP_DIR/.env"
 log_success ".env configuration saved securely at $APP_DIR/.env"
 
-# Install dependencies
-log_info "Installing application dependencies..."
-sudo -u "$CURRENT_USER" npm install --prefer-offline --no-audit --no-fund
-
-# Build TypeScript / Project if configured
 if [ -f "package.json" ]; then
+  # Install dependencies
+  log_info "Installing application dependencies..."
+  sudo -u "$CURRENT_USER" npm install --prefer-offline --no-audit --no-fund
+
+  # Build TypeScript / Project if configured
   if grep -q '"build":' package.json; then
     log_info "Running project build script (npm run build)..."
     sudo -u "$CURRENT_USER" npm run build || true
@@ -950,18 +1014,17 @@ if [ -f "package.json" ]; then
     log_info "Building TypeScript project (npx tsc)..."
     sudo -u "$CURRENT_USER" npx tsc || true
   fi
-fi
 
-# Create credentials dir if needed
-mkdir -p "$APP_DIR/credentials" "$APP_DIR/log"
-chown -R "$CURRENT_USER:$CURRENT_USER" "$APP_DIR"
+  # Create credentials dir if needed
+  mkdir -p "$APP_DIR/credentials" "$APP_DIR/log"
+  chown -R "$CURRENT_USER:$CURRENT_USER" "$APP_DIR"
 
-# Launch or reload with PM2 as the standard user
-log_info "Starting application with PM2 Cluster Mode..."
-sudo -u "$CURRENT_USER" bash <<EOF
+  # Launch or reload with PM2 as the standard user (do not inject shell env; app reads .env)
+  log_info "Starting application with PM2 Cluster Mode..."
+  sudo -u "$CURRENT_USER" bash <<EOF
 cd "$APP_DIR"
 if [ -f "ecosystem.config.js" ]; then
-  pm2 reload ecosystem.config.js --update-env || pm2 start ecosystem.config.js
+  pm2 reload ecosystem.config.js || pm2 start ecosystem.config.js
 elif [ -f "dist/server.js" ]; then
   pm2 start dist/server.js --name "server" -i 2 --kill-timeout 5000 || pm2 reload server
 elif [ -f "dist/index.js" ]; then
@@ -976,8 +1039,11 @@ fi
 pm2 save || true
 EOF
 
-log_success "PM2 application cluster launched."
-TRACK_PM2_STARTED=true
+  log_success "PM2 application cluster launched."
+  TRACK_PM2_STARTED=true
+else
+  log_warn "No package.json found in $APP_DIR — skipping npm install, build, and PM2 launch."
+fi
 
 # ==============================================================================
 # STEP 8: CONFIGURE NGINX & SSL
@@ -1091,7 +1157,7 @@ ufw allow OpenSSH || ufw allow 22/tcp
 ufw allow 80/tcp
 ufw allow 443/tcp
 
-if [[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]]; then
+if [ "$SKIP_POSTGRES" = false ] && [[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]]; then
   if [ "$PG_CLIENT_IP" = "0.0.0.0/0" ]; then
     ufw allow 5432/tcp
     log_info "UFW: Port 5432 opened for remote PostgreSQL access (all IPs)."
@@ -1132,25 +1198,33 @@ echo -e "  Local App Port:       ${CYAN}http://127.0.0.1:$APP_PORT${NC}"
 echo -e "  Application Path:     ${CYAN}$APP_DIR${NC}"
 echo -e "  SSL Auto-Renew:       ${GREEN}Enabled (Certbot Systemd Timer)${NC}"
 
-echo -e "\n${BOLD}🗄️ Database Credentials (Local Machine / DBeaver / pgAdmin):${NC}"
-echo -e "  Host / IP:            ${GREEN}$SERVER_IP${NC}"
-echo -e "  Port:                 ${CYAN}5432${NC}"
-echo -e "  Database Name:        ${CYAN}$DB_NAME${NC}"
-echo -e "  Database User:        ${CYAN}$DB_USER${NC}"
-echo -e "  Database Password:    ${YELLOW}$DB_PASS${NC}"
-echo -e "  Remote Access:        ${GREEN}${ALLOW_PG_REMOTE:-Y} (Allowed: $PG_CLIENT_IP)${NC}"
-echo -e "  Connection URI:       ${CYAN}postgresql://$DB_USER:$DB_PASS@$SERVER_IP:5432/$DB_NAME${NC}"
-
-echo -e "\n${BOLD}⚡ Redis Cache:${NC}"
-echo -e "  Redis Host:           ${CYAN}127.0.0.1:$REDIS_PORT (Internal only)${NC}"
-if [ -n "$REDIS_PASS" ]; then
-  echo -e "  Redis Password:       ${YELLOW}$REDIS_PASS${NC}"
+if [ "$SKIP_POSTGRES" = true ]; then
+  echo -e "\n${BOLD}🗄️ PostgreSQL Database:${NC}  ${YELLOW}SKIPPED${NC}"
 else
-  echo -e "  Redis Password:       ${CYAN}(None / Localhost only)${NC}"
+  echo -e "\n${BOLD}🗄️ Database Credentials (Local Machine / DBeaver / pgAdmin):${NC}"
+  echo -e "  Host / IP:            ${GREEN}$SERVER_IP${NC}"
+  echo -e "  Port:                 ${CYAN}5432${NC}"
+  echo -e "  Database Name:        ${CYAN}$DB_NAME${NC}"
+  echo -e "  Database User:        ${CYAN}$DB_USER${NC}"
+  echo -e "  Database Password:    ${YELLOW}$DB_PASS${NC}"
+  echo -e "  Remote Access:        ${GREEN}${ALLOW_PG_REMOTE:-Y} (Allowed: $PG_CLIENT_IP)${NC}"
+  echo -e "  Connection URI:       ${CYAN}postgresql://$DB_USER:$DB_PASS@$SERVER_IP:5432/$DB_NAME${NC}"
+fi
+
+if [ "$SKIP_REDIS" = true ]; then
+  echo -e "\n${BOLD}⚡ Redis Cache:${NC}          ${YELLOW}SKIPPED${NC}"
+else
+  echo -e "\n${BOLD}⚡ Redis Cache:${NC}"
+  echo -e "  Redis Host:           ${CYAN}127.0.0.1:$REDIS_PORT (Internal only)${NC}"
+  if [ -n "$REDIS_PASS" ]; then
+    echo -e "  Redis Password:       ${YELLOW}$REDIS_PASS${NC}"
+  else
+    echo -e "  Redis Password:       ${CYAN}(None / Localhost only)${NC}"
+  fi
 fi
 
 echo -e "\n${BOLD}🛡️ Security Status:${NC}"
-echo -e "  UFW Firewall:         ${GREEN}Active (SSH 22, HTTP 80, HTTPS 443$([[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]] && echo ", Postgres 5432"))${NC}"
+echo -e "  UFW Firewall:         ${GREEN}Active (SSH 22, HTTP 80, HTTPS 443$([ "$SKIP_POSTGRES" = false ] && [[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]] && echo ", Postgres 5432"))${NC}"
 echo -e "  Fail2ban:             ${GREEN}Active (Brute-force protection)${NC}"
 echo -e "  Swap Memory:          ${GREEN}2GB Virtual RAM Active${NC}"
 
