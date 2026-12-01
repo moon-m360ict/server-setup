@@ -64,3 +64,40 @@ When you run the script, it will interactively ask for:
 - **SSL**: Automated Certbot issuance with systemd renewal timer.
 - **Security**: UFW firewall (SSH, HTTP, HTTPS, optional remote Postgres) & Fail2ban brute-force protection.
 - **Error Rollback & Cleanup Trap**: If any step fails or you cancel with `Ctrl+C`, the script lists all resources created so far and prompts you to safely clean them up (removes created DB, Nginx config, App dir, PM2 process, Swapfile) to keep your server clean.
+
+---
+
+## Security Hardening & Bot Protection (`security-update.sh`)
+
+Run `security-update.sh` on any existing Ubuntu/Debian + Nginx server (including servers hosting **multiple projects and domains**) to apply OS security updates and 3-layer bot/DDoS protection:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/moon-m360ict/server-setup/main/security-update.sh | sudo bash
+```
+
+Or download and run locally:
+
+```bash
+wget -qO security-update.sh https://raw.githubusercontent.com/moon-m360ict/server-setup/main/security-update.sh
+sudo bash security-update.sh
+```
+
+### What `security-update.sh` Does
+
+1. **System & Security Updates**: Runs non-interactive `apt-get update && apt-get upgrade` to apply the latest OS security patches.
+2. **Nginx Bot & Secret Scanner Drop (`HTTP 444`)**: Creates `/etc/nginx/snippets/bot-protection.conf` and automatically includes it in every active `server { ... }` block across `/etc/nginx/sites-enabled/*` and `/etc/nginx/conf.d/*.conf` to instantly drop `.php`, `.env`, `.git`, `.sql`, `firebase`, `service-account`, `credentials`, and hidden paths (except `/.well-known`).
+3. **Nginx DDoS Rate Limiting**: Configures `limit_req_zone $binary_remote_addr zone=api_limit:10m rate=30r/s;` in `/etc/nginx/nginx.conf` and applies `limit_req zone=api_limit burst=50 nodelay;` to every `location / { ... }` block across all domains, with automatic backup and rollback if `nginx -t` fails.
+4. **Fail2ban Kernel Banning**: Installs/configures `fail2ban` with `[nginx-botsearch]` and `[nginx-bad-request]` monitoring `/var/log/nginx/*access*.log` (24-hour ban).
+
+### Useful Security Verification Commands
+
+```bash
+# Test HTTP 444 instant drop (expect: Empty reply from server)
+curl -I -k http://localhost/firebase-key.json
+
+# Check banned IPs
+sudo fail2ban-client status nginx-botsearch
+
+# Unban an IP
+sudo fail2ban-client set nginx-botsearch unbanip YOUR_IP
+```

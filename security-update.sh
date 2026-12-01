@@ -36,16 +36,10 @@ echo "     🛡️  MULTI-DOMAIN NGINX & FAIL2BAN SECURITY HARDENING SCRIPT     
 echo "======================================================================"
 echo -e "${NC}"
 
-# Ensure Nginx and Python3 are available
+# Ensure Nginx is installed first
 if ! command -v nginx >/dev/null 2>&1; then
   log_error "Nginx is not installed on this server. Aborting."
   exit 1
-fi
-
-if ! command -v python3 >/dev/null 2>&1; then
-  log_info "Installing python3 for safe Nginx config parsing..."
-  apt-get update -y >/dev/null
-  apt-get install -y python3 >/dev/null
 fi
 
 BACKUP_DIR="/etc/nginx/backups/security-$(date +%Y%m%d-%H%M%S)"
@@ -53,6 +47,7 @@ mkdir -p "$BACKUP_DIR"
 log_info "Backing up existing Nginx configs to $BACKUP_DIR..."
 cp -a /etc/nginx/nginx.conf "$BACKUP_DIR/nginx.conf"
 [ -d /etc/nginx/sites-available ] && cp -a /etc/nginx/sites-available "$BACKUP_DIR/sites-available"
+[ -d /etc/nginx/sites-enabled ] && cp -a /etc/nginx/sites-enabled "$BACKUP_DIR/sites-enabled"
 [ -d /etc/nginx/conf.d ] && cp -a /etc/nginx/conf.d "$BACKUP_DIR/conf.d"
 
 rollback_nginx() {
@@ -62,6 +57,10 @@ rollback_nginx() {
     rm -rf /etc/nginx/sites-available
     cp -a "$BACKUP_DIR/sites-available" /etc/nginx/sites-available
   fi
+  if [ -d "$BACKUP_DIR/sites-enabled" ]; then
+    rm -rf /etc/nginx/sites-enabled
+    cp -a "$BACKUP_DIR/sites-enabled" /etc/nginx/sites-enabled
+  fi
   if [ -d "$BACKUP_DIR/conf.d" ]; then
     rm -rf /etc/nginx/conf.d
     cp -a "$BACKUP_DIR/conf.d" /etc/nginx/conf.d
@@ -70,6 +69,76 @@ rollback_nginx() {
   nginx -t || true
   exit 1
 }
+
+# ==============================================================================
+# LAYER 0: SYSTEM, KERNEL ASLR & NGINX SECURITY UPGRADE
+# ==============================================================================
+log_info "Updating APT package index and upgrading installed packages..."
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
+apt-get update -y
+apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+apt-get install -y curl gnupg2 ca-certificates lsb-release python3 >/dev/null 2>&1 || true
+
+# Check current Nginx version against Nov 2026 CVEs (patched: >= 1.30.8 stable or >= 1.31.10 mainline)
+CURRENT_NGINX_VER=$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9.]*\).*|\1|p')
+log_info "Current Nginx version: ${CURRENT_NGINX_VER:-unknown}"
+
+need_nginx_upstream_upgrade() {
+  local v="$1"
+  [ -z "$v" ] && return 1
+  local major minor patch
+  IFS='.' read -r major minor patch <<< "$v"
+  patch="${patch:-0}"
+  if [ "$major" -eq 1 ]; then
+    if [ "$minor" -lt 30 ]; then
+      return 0
+    elif [ "$minor" -eq 30 ] && [ "$patch" -lt 8 ]; then
+      return 0
+    elif [ "$minor" -eq 31 ] && [ "$patch" -lt 10 ]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+if need_nginx_upstream_upgrade "$CURRENT_NGINX_VER"; then
+  OS_ID=$(. /etc/os-release && echo "${ID,,}")
+  OS_CODENAME=$(lsb_release -cs 2>/dev/null || (. /etc/os-release && echo "$VERSION_CODENAME"))
+  if [[ "$OS_ID" == "ubuntu" || "$OS_ID" == "debian" ]] && [ -n "$OS_CODENAME" ]; then
+    log_warn "Nginx $CURRENT_NGINX_VER is below patched 1.30.8+ / 1.31.10+ (CVE-2026-123007 / CVE-2026-123633)."
+    log_info "Adding official nginx.org repository ($OS_ID / $OS_CODENAME) and upgrading Nginx..."
+    mkdir -p /usr/share/keyrings
+    curl -fsSL https://nginx.org/keys/nginx_signing.key | gpg --dearmor -o /usr/share/keyrings/nginx-archive-keyring.gpg --yes
+    echo "deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] https://nginx.org/packages/${OS_ID} ${OS_CODENAME} nginx" > /etc/apt/sources.list.d/nginx.list
+    cat > /etc/apt/preferences.d/99nginx <<'EOF'
+Package: *
+Pin: origin nginx.org
+Pin: release o=nginx
+Pin-Priority: 900
+EOF
+    apt-get update -y
+    apt-get install -y -o Dpkg::Options::="--force-confold" -o Dpkg::Options::="--force-confdef" nginx || {
+      log_warn "Resolving Ubuntu nginx-common package conflict while preserving /etc/nginx configs..."
+      dpkg --remove --force-depends nginx-common nginx-core nginx-full 2>/dev/null || true
+      apt-get install -y -f -o Dpkg::Options::="--force-confold" nginx
+    }
+    # Ensure existing sites-enabled & nginx.conf remain intact
+    if [ -f "$BACKUP_DIR/nginx.conf" ]; then
+      cp -f "$BACKUP_DIR/nginx.conf" /etc/nginx/nginx.conf
+    fi
+    systemctl unmask nginx 2>/dev/null || true
+    systemctl enable nginx 2>/dev/null || true
+  fi
+fi
+
+apt-get autoremove -y >/dev/null 2>&1 || true
+NEW_NGINX_VER=$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9.]*\).*|\1|p')
+log_success "System packages & Nginx updated (Active Nginx: ${NEW_NGINX_VER:-unknown})."
+
+# Ensure ASLR (Address Space Layout Randomization) is enabled (kernel.randomize_va_space = 2)
+sysctl -w kernel.randomize_va_space=2 >/dev/null 2>&1 || true
+echo "kernel.randomize_va_space = 2" > /etc/sysctl.d/99-security.conf
 
 # ==============================================================================
 # LAYER 1: SHARED NGINX BOT & SECRET SCANNER DROP SNIPPET (HTTP 444)
@@ -267,20 +336,18 @@ for path in files:
 PYEOF
 fi
 
-# Validate and reload Nginx
+# Validate and restart Nginx (full restart loads the upgraded Nginx binary into memory)
 log_info "Testing Nginx configuration..."
 if ! nginx -t; then
   rollback_nginx
 fi
-systemctl reload nginx || systemctl restart nginx
-log_success "Nginx hardened and reloaded successfully."
+systemctl restart nginx
+log_success "Nginx upgraded, hardened, and restarted successfully."
 
 # ==============================================================================
 # LAYER 2: FAIL2BAN KERNEL-LEVEL BANNING (ALL NGINX ACCESS LOGS)
 # ==============================================================================
 log_info "Layer 2/3: Installing & configuring Fail2ban..."
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -y >/dev/null
 apt-get install -y fail2ban >/dev/null
 
 # Ensure nginx-bad-request filter exists (some Ubuntu versions omit it)
@@ -349,6 +416,8 @@ echo ""
 echo -e "${GREEN}${BOLD}======================================================================${NC}"
 echo -e "${GREEN}${BOLD}        🛡️  SECURITY HARDENING APPLIED TO ALL PROJECTS & DOMAINS      ${NC}"
 echo -e "${GREEN}${BOLD}======================================================================${NC}"
+echo -e "  ${BOLD}• Nginx Version:${NC}      ${CYAN}${NEW_NGINX_VER:-unknown}${NC}"
+echo -e "  ${BOLD}• Kernel ASLR:${NC}        ${CYAN}Enabled (randomize_va_space = 2)${NC}"
 echo -e "  ${BOLD}• Nginx Bot Snippet:${NC}  ${CYAN}/etc/nginx/snippets/bot-protection.conf${NC}"
 echo -e "  ${BOLD}• Nginx Rate Limit:${NC}   ${CYAN}30 req/s (burst=50 nodelay)${NC}"
 echo -e "  ${BOLD}• Fail2ban Jails:${NC}     ${CYAN}nginx-botsearch, nginx-bad-request (24h ban)${NC}"
