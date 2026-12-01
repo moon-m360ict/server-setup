@@ -210,14 +210,16 @@ PYEOF
 # ==============================================================================
 log_info "Scanning all enabled Nginx site configs (multi-project & multi-domain)..."
 
-# Collect unique real config files from sites-enabled/* and conf.d/*.conf
+# Collect unique real config files from sites-enabled/*, sites-available/*, and conf.d/*.conf
 SITE_FILES=()
-if [ -d /etc/nginx/sites-enabled ]; then
-  while IFS= read -r -d '' f; do
-    real_f=$(readlink -f "$f" 2>/dev/null || echo "$f")
-    [ -f "$real_f" ] && SITE_FILES+=("$real_f")
-  done < <(find /etc/nginx/sites-enabled -maxdepth 1 \( -type f -o -type l \) -print0)
-fi
+for dir in /etc/nginx/sites-enabled /etc/nginx/sites-available; do
+  if [ -d "$dir" ]; then
+    while IFS= read -r -d '' f; do
+      real_f=$(readlink -f "$f" 2>/dev/null || echo "$f")
+      [ -f "$real_f" ] && SITE_FILES+=("$real_f")
+    done < <(find "$dir" -maxdepth 1 \( -type f -o -type l \) -print0)
+  fi
+done
 
 if [ -d /etc/nginx/conf.d ]; then
   while IFS= read -r -d '' f; do
@@ -253,6 +255,18 @@ def extract_server_domains(text):
         flat.extend(d.split())
     return ", ".join(dict.fromkeys(flat)) or "(default/unnamed)"
 
+def strip_nginx_comment(line):
+    in_sq = False
+    in_dq = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == '#' and not in_sq and not in_dq:
+            return line[:idx]
+    return line
+
 def patch_nginx_site(text):
     lines = text.splitlines(keepends=True)
     out = []
@@ -264,13 +278,16 @@ def patch_nginx_site(text):
     loc_has_rate_limit = False
     loc_insert_idx = None
 
-    # First pass: track server blocks and location / blocks using brace counting
-    # Simpler & safer: inject per server block and per location / block
     i = 0
-    # Remove any old inline bot-scanner block from setup-server.sh if we're adding snippet
     while i < len(lines):
         line = lines[i]
-        stripped = line.strip()
+        code = strip_nginx_comment(line)
+        stripped = code.strip()
+
+        if not stripped:
+            out.append(line)
+            i += 1
+            continue
 
         # Detect start of a server { block
         if re.match(r'^server\s*\{', stripped):
@@ -278,12 +295,11 @@ def patch_nginx_site(text):
             server_has_snippet[brace_depth + 1] = False
 
         # Track existing snippet include inside current server block
-        if server_depths and 'snippets/bot-protection.conf' in line:
+        if server_depths and 'snippets/bot-protection.conf' in code:
             server_has_snippet[server_depths[-1]] = True
 
         # Detect 'location / {' inside a server block
         if server_depths and not in_location_slash and re.match(r'^location\s+/\s*\{', stripped):
-            # Insert bot-protection include right above location / { if not already in this server block
             srv_d = server_depths[-1]
             if not server_has_snippet.get(srv_d, False):
                 indent = line[:len(line) - len(line.lstrip())]
@@ -293,33 +309,36 @@ def patch_nginx_site(text):
 
             out.append(line)
             in_location_slash = True
-            loc_slash_depth = brace_depth + line.count('{') - line.count('}')
-            loc_has_rate_limit = False
+            delta = code.count('{') - code.count('}')
+            loc_slash_depth = brace_depth + delta
+            loc_has_rate_limit = 'limit_req' in code and 'api_limit' in code
             loc_insert_idx = len(out)
-            brace_depth += line.count('{') - line.count('}')
+            brace_depth += delta
+            if brace_depth < loc_slash_depth:
+                in_location_slash = False
+                loc_insert_idx = None
             i += 1
             continue
 
-        if in_location_slash and 'limit_req' in line and 'api_limit' in line:
+        if in_location_slash and 'limit_req' in code and 'api_limit' in code:
             loc_has_rate_limit = True
 
-        brace_depth += line.count('{') - line.count('}')
+        brace_depth += code.count('{') - code.count('}')
         out.append(line)
 
         if in_location_slash and brace_depth < loc_slash_depth:
             if not loc_has_rate_limit and loc_insert_idx is not None:
-                # Match indentation of lines inside location /
                 inner_indent = "        "
-                if loc_insert_idx < len(out) - 1:
-                    nxt = out[loc_insert_idx]
-                    if nxt.strip():
-                        inner_indent = nxt[:len(nxt) - len(nxt.lstrip())]
+                for k in range(loc_insert_idx, len(out) - 1):
+                    cand = strip_nginx_comment(out[k]).strip()
+                    if cand:
+                        inner_indent = out[k][:len(out[k]) - len(out[k].lstrip())]
+                        break
                 out.insert(loc_insert_idx, f"{inner_indent}limit_req zone=api_limit burst=50 nodelay;\n")
             in_location_slash = False
             loc_insert_idx = None
 
         while server_depths and brace_depth < server_depths[-1]:
-            # If server block had no 'location / {' (e.g. redirect-only port 80 block), still check if needed
             server_depths.pop()
 
         i += 1
