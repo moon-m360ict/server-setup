@@ -347,6 +347,11 @@ if [ "$CURRENT_STEP" -eq 2 ]; then
       log_warn "GitHub repository URL cannot be empty! (or type 'skip' to skip cloning)"
       continue
     fi
+    # Reject obvious GitHub 3-segment path typos (e.g. github.com/user/org/repo.git)
+    if [[ "$_IN" =~ ^https?://([^@]+@)?github\.com/[^/]+/[^/]+/.+ ]]; then
+      log_warn "Invalid GitHub URL: GitHub only allows <owner>/<repo> (2 path segments), e.g. https://<token>@github.com/ontheway-queen/alamin-erp-server.git"
+      continue
+    fi
     # Accept any valid https:// or git@ SSH repository URL (including tokens & nested paths)
     if [[ "$_IN" =~ ^https?://[^/]+/.+ ]] || [[ "$_IN" =~ ^git@[^:]+:.+ ]]; then
       GIT_REPO_URL="$_IN"
@@ -947,6 +952,7 @@ elif [ ! -d "$APP_DIR" ]; then
   chown "$CURRENT_USER:$CURRENT_USER" "$(dirname "$APP_DIR")"
   log_info "Cloning repository $GIT_REPO_URL ($GIT_BRANCH)..."
   # Use token from environment if set; otherwise fall back to embedded URL
+  GIT_CLONE_STATUS=0
   if [ -n "${GITHUB_TOKEN:-}" ] && [[ "$GIT_REPO_URL" == https://* ]]; then
     CLEAN_GIT_URL="$GIT_REPO_URL"
     if [[ "$GIT_REPO_URL" == https://*@* ]]; then
@@ -955,12 +961,10 @@ elif [ ! -d "$APP_DIR" ]; then
     CRED_FILE="/tmp/git-cred-${RANDOM}"
     echo "https://$GITHUB_TOKEN:@github.com" > "$CRED_FILE"
     chmod 600 "$CRED_FILE"
-    sudo -u "$CURRENT_USER" git -c credential.helper="store --file=$CRED_FILE" clone -b "$GIT_BRANCH" "$CLEAN_GIT_URL" "$APP_DIR" <&3
-    GIT_CLONE_STATUS=$?
+    sudo -u "$CURRENT_USER" git -c credential.helper="store --file=$CRED_FILE" clone -b "$GIT_BRANCH" "$CLEAN_GIT_URL" "$APP_DIR" <&3 || GIT_CLONE_STATUS=$?
     rm -f "$CRED_FILE"
   else
-    sudo -u "$CURRENT_USER" git clone -b "$GIT_BRANCH" "$GIT_REPO_URL" "$APP_DIR" <&3
-    GIT_CLONE_STATUS=$?
+    sudo -u "$CURRENT_USER" git clone -b "$GIT_BRANCH" "$GIT_REPO_URL" "$APP_DIR" <&3 || GIT_CLONE_STATUS=$?
   fi
   if [ $GIT_CLONE_STATUS -ne 0 ]; then
     log_error "Failed to clone repository. Verify the URL, branch ('$GIT_BRANCH'), and token."
