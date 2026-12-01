@@ -76,8 +76,10 @@ rollback_nginx() {
 log_info "Updating APT package index and upgrading installed packages..."
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
-apt-get update -y
-apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+# Disable deprecated certbot PPA if present (causes 404 on Ubuntu 24.04 noble)
+rm -f /etc/apt/sources.list.d/*certbot*.list /etc/apt/sources.list.d/*certbot*.sources 2>/dev/null || true
+apt-get update -y || log_warn "Some APT repositories failed to update; continuing with available sources..."
+apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" || log_warn "APT upgrade had warnings; continuing..."
 apt-get install -y curl gnupg2 ca-certificates lsb-release python3 >/dev/null 2>&1 || true
 
 # Check current Nginx version against Nov 2026 CVEs (patched: >= 1.30.8 stable or >= 1.31.10 mainline)
@@ -117,7 +119,7 @@ Pin: origin nginx.org
 Pin: release o=nginx
 Pin-Priority: 900
 EOF
-    apt-get update -y
+    apt-get update -y || true
     apt-get install -y -o Dpkg::Options::="--force-confold" -o Dpkg::Options::="--force-confdef" nginx || {
       log_warn "Resolving Ubuntu nginx-common package conflict while preserving /etc/nginx configs..."
       dpkg --remove --force-depends nginx-common nginx-core nginx-full 2>/dev/null || true
