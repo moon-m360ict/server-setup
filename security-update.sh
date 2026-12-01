@@ -231,19 +231,18 @@ fi
 if [ "${#SITE_FILES[@]}" -eq 0 ]; then
   log_warn "No active site configs found in /etc/nginx/sites-enabled or /etc/nginx/conf.d."
 else
-  # Deduplicate and patch each site file safely
-  printf '%s\0' "${SITE_FILES[@]}" | python3 - <<'PYEOF'
+  # Deduplicate and patch each site file safely (pass file paths via argv, not stdin, since heredoc uses stdin)
+  python3 - "${SITE_FILES[@]}" <<'PYEOF'
 import sys
 import re
 from pathlib import Path
 
-raw = sys.stdin.buffer.read().split(b'\0')
 files = []
 seen = set()
-for item in raw:
+for item in sys.argv[1:]:
     if not item:
         continue
-    p = Path(item.decode('utf-8'))
+    p = Path(item)
     if str(p) not in seen:
         seen.add(str(p))
         files.append(p)
