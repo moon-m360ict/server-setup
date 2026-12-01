@@ -1,0 +1,362 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Production Server Hardening & Bot Attack Protection Script
+# Multi-Project & Multi-Domain Auto-Hardening for Ubuntu / Debian + Nginx
+#
+# Implements 3-layer defense:
+#   1. Nginx HTTP 444 instant connection drop for scanner/secret/hidden paths
+#   2. Fail2ban kernel-level IP banning (24h) across all Nginx access logs
+#   3. Nginx DDoS rate limiting (30r/s, burst=50) across all sites/domains
+# ==============================================================================
+
+set -euo pipefail
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+log_info()    { echo -e "${BLUE}${BOLD}[INFO]${NC} $1"; }
+log_success() { echo -e "${GREEN}${BOLD}[SUCCESS]${NC} $1"; }
+log_warn()    { echo -e "${YELLOW}${BOLD}[WARNING]${NC} $1"; }
+log_error()   { echo -e "${RED}${BOLD}[ERROR]${NC} $1"; }
+
+if [ "$EUID" -ne 0 ]; then
+  log_error "Please run this script as root or with sudo:"
+  log_error "  sudo bash security-update.sh"
+  exit 1
+fi
+
+echo -e "${CYAN}${BOLD}"
+echo "======================================================================"
+echo "     🛡️  MULTI-DOMAIN NGINX & FAIL2BAN SECURITY HARDENING SCRIPT      "
+echo "======================================================================"
+echo -e "${NC}"
+
+# Ensure Nginx and Python3 are available
+if ! command -v nginx >/dev/null 2>&1; then
+  log_error "Nginx is not installed on this server. Aborting."
+  exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+  log_info "Installing python3 for safe Nginx config parsing..."
+  apt-get update -y >/dev/null
+  apt-get install -y python3 >/dev/null
+fi
+
+BACKUP_DIR="/etc/nginx/backups/security-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BACKUP_DIR"
+log_info "Backing up existing Nginx configs to $BACKUP_DIR..."
+cp -a /etc/nginx/nginx.conf "$BACKUP_DIR/nginx.conf"
+[ -d /etc/nginx/sites-available ] && cp -a /etc/nginx/sites-available "$BACKUP_DIR/sites-available"
+[ -d /etc/nginx/conf.d ] && cp -a /etc/nginx/conf.d "$BACKUP_DIR/conf.d"
+
+rollback_nginx() {
+  log_error "Nginx configuration test failed! Rolling back to $BACKUP_DIR..."
+  cp -f "$BACKUP_DIR/nginx.conf" /etc/nginx/nginx.conf
+  if [ -d "$BACKUP_DIR/sites-available" ]; then
+    rm -rf /etc/nginx/sites-available
+    cp -a "$BACKUP_DIR/sites-available" /etc/nginx/sites-available
+  fi
+  if [ -d "$BACKUP_DIR/conf.d" ]; then
+    rm -rf /etc/nginx/conf.d
+    cp -a "$BACKUP_DIR/conf.d" /etc/nginx/conf.d
+  fi
+  rm -f /etc/nginx/snippets/bot-protection.conf
+  nginx -t || true
+  exit 1
+}
+
+# ==============================================================================
+# LAYER 1: SHARED NGINX BOT & SECRET SCANNER DROP SNIPPET (HTTP 444)
+# ==============================================================================
+log_info "Layer 1/3: Creating shared Nginx bot-protection snippet..."
+mkdir -p /etc/nginx/snippets
+
+cat > /etc/nginx/snippets/bot-protection.conf <<'EOF'
+# ==============================================================
+# Auto-Generated Bot & Vulnerability Scanner Protection (HTTP 444)
+# ==============================================================
+
+# 1. Drop sensitive file extensions immediately
+location ~* \.(php|env|git|sql|bak|asp|aspx|jsp|ini|conf|config|sh|yaml|yml)$ {
+    access_log off;
+    log_not_found off;
+    return 444;
+}
+
+# 2. Drop credential, secret key, and CMS scanner patterns
+location ~* (firebase|service-account|credentials|application_default|gcp-sa|phpinfo|wp-login|wp-admin|xmlrpc) {
+    access_log off;
+    log_not_found off;
+    return 444;
+}
+
+# 3. Block hidden files and directories (e.g. /.git, /.env) except /.well-known
+location ~ /\.(?!well-known).* {
+    access_log off;
+    log_not_found off;
+    return 444;
+}
+EOF
+
+log_success "Created /etc/nginx/snippets/bot-protection.conf"
+
+# ==============================================================================
+# LAYER 3 (PRE-REQ): CONFIGURE RATE LIMIT ZONE IN /etc/nginx/nginx.conf
+# ==============================================================================
+log_info "Layer 3/3 (Step A): Configuring global rate limit zone in /etc/nginx/nginx.conf..."
+
+python3 - <<'PYEOF'
+import re
+from pathlib import Path
+
+nginx_conf = Path("/etc/nginx/nginx.conf")
+text = nginx_conf.read_text()
+
+if "zone=api_limit:" in text:
+    print("  [OK] limit_req_zone 'api_limit' already present in nginx.conf")
+else:
+    # Insert inside http { ... } right after 'http {'
+    new_text, count = re.subn(
+        r'(\bhttp\s*\{)',
+        r'\1\n    # DDoS / Rate Limiting Protection (30 req/s per IP)\n    limit_req_zone $binary_remote_addr zone=api_limit:10m rate=30r/s;\n',
+        text,
+        count=1
+    )
+    if count == 0:
+        raise SystemExit("ERROR: Could not find 'http {' block in /etc/nginx/nginx.conf")
+    nginx_conf.write_text(new_text)
+    print("  [ADDED] limit_req_zone $binary_remote_addr zone=api_limit:10m rate=30r/s; to nginx.conf")
+PYEOF
+
+# ==============================================================================
+# APPLY BOT PROTECTION + RATE LIMITING TO ALL PROJECTS / DOMAINS ON SERVER
+# ==============================================================================
+log_info "Scanning all enabled Nginx site configs (multi-project & multi-domain)..."
+
+# Collect unique real config files from sites-enabled/* and conf.d/*.conf
+SITE_FILES=()
+if [ -d /etc/nginx/sites-enabled ]; then
+  while IFS= read -r -d '' f; do
+    real_f=$(readlink -f "$f" 2>/dev/null || echo "$f")
+    [ -f "$real_f" ] && SITE_FILES+=("$real_f")
+  done < <(find /etc/nginx/sites-enabled -maxdepth 1 \( -type f -o -type l \) -print0)
+fi
+
+if [ -d /etc/nginx/conf.d ]; then
+  while IFS= read -r -d '' f; do
+    real_f=$(readlink -f "$f" 2>/dev/null || echo "$f")
+    [ -f "$real_f" ] && SITE_FILES+=("$real_f")
+  done < <(find /etc/nginx/conf.d -maxdepth 1 -name '*.conf' \( -type f -o -type l \) -print0)
+fi
+
+if [ "${#SITE_FILES[@]}" -eq 0 ]; then
+  log_warn "No active site configs found in /etc/nginx/sites-enabled or /etc/nginx/conf.d."
+else
+  # Deduplicate and patch each site file safely
+  printf '%s\0' "${SITE_FILES[@]}" | python3 - <<'PYEOF'
+import sys
+import re
+from pathlib import Path
+
+raw = sys.stdin.buffer.read().split(b'\0')
+files = []
+seen = set()
+for item in raw:
+    if not item:
+        continue
+    p = Path(item.decode('utf-8'))
+    if str(p) not in seen:
+        seen.add(str(p))
+        files.append(p)
+
+def extract_server_domains(text):
+    domains = re.findall(r'server_name\s+([^;]+);', text)
+    flat = []
+    for d in domains:
+        flat.extend(d.split())
+    return ", ".join(dict.fromkeys(flat)) or "(default/unnamed)"
+
+def patch_nginx_site(text):
+    lines = text.splitlines(keepends=True)
+    out = []
+    brace_depth = 0
+    server_depths = []
+    in_location_slash = False
+    loc_slash_depth = 0
+    server_has_snippet = {}
+    loc_has_rate_limit = False
+    loc_insert_idx = None
+
+    # First pass: track server blocks and location / blocks using brace counting
+    # Simpler & safer: inject per server block and per location / block
+    i = 0
+    # Remove any old inline bot-scanner block from setup-server.sh if we're adding snippet
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+
+        # Detect start of a server { block
+        if re.match(r'^server\s*\{', stripped):
+            server_depths.append(brace_depth + 1)
+            server_has_snippet[brace_depth + 1] = False
+
+        # Track existing snippet include inside current server block
+        if server_depths and 'snippets/bot-protection.conf' in line:
+            server_has_snippet[server_depths[-1]] = True
+
+        # Detect 'location / {' inside a server block
+        if server_depths and not in_location_slash and re.match(r'^location\s+/\s*\{', stripped):
+            # Insert bot-protection include right above location / { if not already in this server block
+            srv_d = server_depths[-1]
+            if not server_has_snippet.get(srv_d, False):
+                indent = line[:len(line) - len(line.lstrip())]
+                out.append(f"{indent}# Bot & vulnerability scanner protection (HTTP 444)\n")
+                out.append(f"{indent}include snippets/bot-protection.conf;\n\n")
+                server_has_snippet[srv_d] = True
+
+            out.append(line)
+            in_location_slash = True
+            loc_slash_depth = brace_depth + line.count('{') - line.count('}')
+            loc_has_rate_limit = False
+            loc_insert_idx = len(out)
+            brace_depth += line.count('{') - line.count('}')
+            i += 1
+            continue
+
+        if in_location_slash and 'limit_req' in line and 'api_limit' in line:
+            loc_has_rate_limit = True
+
+        brace_depth += line.count('{') - line.count('}')
+        out.append(line)
+
+        if in_location_slash and brace_depth < loc_slash_depth:
+            if not loc_has_rate_limit and loc_insert_idx is not None:
+                # Match indentation of lines inside location /
+                inner_indent = "        "
+                if loc_insert_idx < len(out) - 1:
+                    nxt = out[loc_insert_idx]
+                    if nxt.strip():
+                        inner_indent = nxt[:len(nxt) - len(nxt.lstrip())]
+                out.insert(loc_insert_idx, f"{inner_indent}limit_req zone=api_limit burst=50 nodelay;\n")
+            in_location_slash = False
+            loc_insert_idx = None
+
+        while server_depths and brace_depth < server_depths[-1]:
+            # If server block had no 'location / {' (e.g. redirect-only port 80 block), still check if needed
+            server_depths.pop()
+
+        i += 1
+
+    return "".join(out)
+
+for path in files:
+    orig = path.read_text()
+    domains = extract_server_domains(orig)
+    patched = patch_nginx_site(orig)
+    if patched != orig:
+        path.write_text(patched)
+        print(f"  [UPDATED] {path}  (Domains: {domains})")
+    else:
+        print(f"  [OK]      {path}  (Already hardened | Domains: {domains})")
+PYEOF
+fi
+
+# Validate and reload Nginx
+log_info "Testing Nginx configuration..."
+if ! nginx -t; then
+  rollback_nginx
+fi
+systemctl reload nginx || systemctl restart nginx
+log_success "Nginx hardened and reloaded successfully."
+
+# ==============================================================================
+# LAYER 2: FAIL2BAN KERNEL-LEVEL BANNING (ALL NGINX ACCESS LOGS)
+# ==============================================================================
+log_info "Layer 2/3: Installing & configuring Fail2ban..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y >/dev/null
+apt-get install -y fail2ban >/dev/null
+
+# Ensure nginx-bad-request filter exists (some Ubuntu versions omit it)
+if [ ! -f /etc/fail2ban/filter.d/nginx-bad-request.conf ]; then
+  log_info "Creating missing /etc/fail2ban/filter.d/nginx-bad-request.conf filter..."
+  cat > /etc/fail2ban/filter.d/nginx-bad-request.conf <<'EOF'
+[Definition]
+failregex = ^<HOST> - .* "(GET|POST|HEAD|PUT|DELETE|OPTIONS|PATCH) .* HTTP/.*" (400|403|404|444) .*$
+ignoreregex =
+EOF
+fi
+
+JAIL_LOCAL="/etc/fail2ban/jail.local"
+touch "$JAIL_LOCAL"
+
+python3 - <<'PYEOF'
+from pathlib import Path
+
+jail_path = Path("/etc/fail2ban/jail.local")
+text = jail_path.read_text()
+
+jails = {
+    "nginx-botsearch": """
+[nginx-botsearch]
+enabled  = true
+port     = http,https
+filter   = nginx-botsearch
+logpath  = /var/log/nginx/*access*.log
+maxretry = 4
+findtime = 60
+bantime  = 86400
+""",
+    "nginx-bad-request": """
+[nginx-bad-request]
+enabled  = true
+port     = http,https
+filter   = nginx-bad-request
+logpath  = /var/log/nginx/*access*.log
+maxretry = 5
+findtime = 60
+bantime  = 86400
+"""
+}
+
+updated = False
+for name, block in jails.items():
+    if f"[{name}]" in text:
+        print(f"  [OK]      [{name}] already configured in {jail_path}")
+    else:
+        text = text.rstrip() + "\n" + block
+        updated = True
+        print(f"  [ADDED]   [{name}] to {jail_path}")
+
+if updated:
+    jail_path.write_text(text.lstrip("\n"))
+PYEOF
+
+systemctl enable fail2ban
+systemctl restart fail2ban
+log_success "Fail2ban active and monitoring /var/log/nginx/*access*.log across all domains."
+
+# ==============================================================================
+# SUMMARY & VERIFICATION
+# ==============================================================================
+echo ""
+echo -e "${GREEN}${BOLD}======================================================================${NC}"
+echo -e "${GREEN}${BOLD}        🛡️  SECURITY HARDENING APPLIED TO ALL PROJECTS & DOMAINS      ${NC}"
+echo -e "${GREEN}${BOLD}======================================================================${NC}"
+echo -e "  ${BOLD}• Nginx Bot Snippet:${NC}  ${CYAN}/etc/nginx/snippets/bot-protection.conf${NC}"
+echo -e "  ${BOLD}• Nginx Rate Limit:${NC}   ${CYAN}30 req/s (burst=50 nodelay)${NC}"
+echo -e "  ${BOLD}• Fail2ban Jails:${NC}     ${CYAN}nginx-botsearch, nginx-bad-request (24h ban)${NC}"
+echo -e "  ${BOLD}• Config Backup:${NC}      ${CYAN}$BACKUP_DIR${NC}"
+echo ""
+echo -e "${BOLD}Useful Verification Commands:${NC}"
+echo -e "  Test HTTP 444 drop:   ${CYAN}curl -I -k http://localhost/firebase-key.json${NC}"
+echo -e "  Check Fail2ban bans:  ${CYAN}sudo fail2ban-client status nginx-botsearch${NC}"
+echo -e "  Unban an IP:          ${CYAN}sudo fail2ban-client set nginx-botsearch unbanip <IP>${NC}"
+echo -e "  Live Nginx logs:      ${CYAN}sudo tail -f /var/log/nginx/access.log${NC}"
+echo -e "======================================================================\n"
