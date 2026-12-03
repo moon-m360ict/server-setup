@@ -371,88 +371,111 @@ log_success "Nginx upgraded, hardened, and restarted successfully."
 log_info "Layer 2/3: Installing & configuring Fail2ban..."
 apt-get install -y fail2ban >/dev/null
 
-# Ensure nginx-bad-request filter only bans 400/444 (avoid false-positive bans on normal API/website 404s)
-log_info "Configuring /etc/fail2ban/filter.d/nginx-bad-request.conf (400/444 only)..."
-cat > /etc/fail2ban/filter.d/nginx-bad-request.conf <<'EOF'
-[Definition]
-failregex = ^<HOST> - .* "(GET|POST|HEAD|PUT|DELETE|OPTIONS|PATCH) .* HTTP/.*" (400|444) .*$
-ignoreregex =
-EOF
-
-# Collect all server IPs (localhost + private + public + optional FAIL2BAN_WHITELIST) to prevent self-blocking
-SELF_PUBLIC_IP=$(curl -s --max-time 4 https://ifconfig.me || curl -s --max-time 4 https://api.ipify.org || true)
-SELF_PRIVATE_IPS=$(hostname -I 2>/dev/null || true)
-IGNORE_IPS="127.0.0.1/8 ::1 ${SELF_PRIVATE_IPS} ${SELF_PUBLIC_IP} ${FAIL2BAN_WHITELIST:-}"
-IGNORE_IPS=$(echo "$IGNORE_IPS" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' ' | sed 's/ *$//')
-log_info "Fail2ban whitelist (ignoreip): $IGNORE_IPS"
-
-JAIL_LOCAL="/etc/fail2ban/jail.local"
-touch "$JAIL_LOCAL"
-
-IGNORE_IPS="$IGNORE_IPS" python3 - <<'PYEOF'
-import os
-import re
-from pathlib import Path
-
-jail_path = Path("/etc/fail2ban/jail.local")
-text = jail_path.read_text()
-ignore_ips = os.environ.get("IGNORE_IPS", "127.0.0.1/8 ::1").strip()
-
-# Ensure [DEFAULT] has ignoreip so the server never bans itself
-if "[DEFAULT]" in text:
-    if re.search(r'(?m)^ignoreip\s*=', text):
-        text = re.sub(r'(?m)^ignoreip\s*=.*$', f'ignoreip = {ignore_ips}', text, count=1)
-    else:
-        text = text.replace("[DEFAULT]", f"[DEFAULT]\nignoreip = {ignore_ips}", 1)
-    print(f"  [UPDATED] [DEFAULT] ignoreip in {jail_path}")
-else:
-    text = f"[DEFAULT]\nignoreip = {ignore_ips}\n\n" + text.lstrip("\n")
-    print(f"  [ADDED]   [DEFAULT] ignoreip to {jail_path}")
-
-jails = {
-    "nginx-botsearch": """
-[nginx-botsearch]
-enabled  = true
-port     = http,https
-filter   = nginx-botsearch
-logpath  = /var/log/nginx/*access*.log
-maxretry = 4
-findtime = 60
-bantime  = 86400
-""",
-    "nginx-bad-request": """
-[nginx-bad-request]
-enabled  = true
-port     = http,https
-filter   = nginx-bad-request
-logpath  = /var/log/nginx/*access*.log
-maxretry = 5
-findtime = 60
-bantime  = 86400
-"""
+# Disable the legacy status-only jail, including on previously hardened hosts.
+# Keep SSH settings untouched. Use a dedicated scanner-path filter instead.
+F2B_DIR=/etc/fail2ban
+F2B_BACKUP=$(mktemp -d /var/tmp/fail2ban-security.XXXXXX)
+JAIL_FILE="$F2B_DIR/jail.d/zzzz-m360-security.local"
+FILTER_FILE="$F2B_DIR/filter.d/m360-nginx-scanner.conf"
+mkdir -p "$F2B_DIR/jail.d" "$F2B_DIR/filter.d"
+for f in "$JAIL_FILE" "$FILTER_FILE"; do
+  if [ -f "$f" ]; then cp -a "$f" "$F2B_BACKUP/$(basename "$f")"; fi
+done
+restore_fail2ban() {
+  local f
+  for f in "$JAIL_FILE" "$FILTER_FILE"; do
+    if [ -f "$F2B_BACKUP/$(basename "$f")" ]; then
+      cp -a "$F2B_BACKUP/$(basename "$f")" "$f"
+    else
+      rm -f "$f"
+    fi
+  done
+  fail2ban-client reload || true
 }
 
-for name, block in jails.items():
-    if f"[{name}]" in text:
-        print(f"  [OK]      [{name}] already configured in {jail_path}")
-    else:
-        text = text.rstrip() + "\n" + block
-        print(f"  [ADDED]   [{name}] to {jail_path}")
-
-jail_path.write_text(text.lstrip("\n"))
+PUBLIC_IP=$(curl -4 -fsSL --connect-timeout 5 --max-time 10 https://checkip.amazonaws.com || true)
+LOCAL_IPS=$(ip -o -4 addr show scope global | awk '{print $4}' | cut -d/ -f1)
+# Public egress may be shared by other hosts. Only trust it when explicitly
+# requested, or when it is the public address of this Lightsail instance.
+# Lightsail metadata exposes the instance public address without relying on egress.
+TOKEN=$(curl -fsS --connect-timeout 1 --max-time 2 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token || true)
+OWN_PUBLIC=""
+if [ -n "$TOKEN" ]; then
+  OWN_PUBLIC=$(curl -fsS --connect-timeout 1 --max-time 2 -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/public-ipv4 || true)
+fi
+SELF_IPS=$(python3 - "$OWN_PUBLIC" "$LOCAL_IPS" "${TRUSTED_FRONTEND_IPS:-}" <<'PYEOF'
+import ipaddress, sys
+ips = set()
+for value in ' '.join(sys.argv[1:]).split():
+    try:
+        ip = ipaddress.ip_address(value)
+        if not ip.is_unspecified and not ip.is_multicast:
+            ips.add(str(ip))
+    except ValueError:
+        raise SystemExit('Invalid trusted IP: ' + value)
+print(' '.join(sorted(ips)))
 PYEOF
+)
+if [ -z "$OWN_PUBLIC" ]; then
+  log_warn "Instance public IP unavailable via IMDSv2; egress IP $PUBLIC_IP is not automatically trusted. Set TRUSTED_FRONTEND_IPS explicitly if required."
+fi
 
-systemctl enable fail2ban
-systemctl restart fail2ban
+touch /var/log/nginx/m360-scanner-access.log
+cat > "$FILTER_FILE" <<'EOF'
+[Definition]
+# Match only explicit scanner paths rejected by Nginx, not normal API errors.
+failregex = ^<HOST> - \S+ \[[^\]]*\] "[A-Z]+ /(?i:\.env(?:[./?][^ ]*)?|\.git(?:/[^ ]*)?|wp-login\.php(?:\?[^ ]*)?|wp-admin(?:/[^ ]*)?|xmlrpc\.php(?:\?[^ ]*)?) HTTP/[0-9.]+" 444(?:\s|$)
+ignoreregex =
+EOF
+cat > "$JAIL_FILE" <<EOF
+# Managed by security-update.sh
+[nginx-bad-request]
+enabled = false
 
-# Unban any whitelisted self IPs in case they were banned previously
-for ip in $IGNORE_IPS; do
-  [[ "$ip" == */* || "$ip" == "::1" ]] && continue
-  fail2ban-client set nginx-botsearch unbanip "$ip" >/dev/null 2>&1 || true
-  fail2ban-client set nginx-bad-request unbanip "$ip" >/dev/null 2>&1 || true
+[nginx-botsearch]
+enabled = false
+
+[m360-nginx-scanner]
+enabled = true
+port = http,https
+filter = m360-nginx-scanner
+backend = auto
+logpath = /var/log/nginx/m360-scanner-access.log
+maxretry = 5
+findtime = 60
+bantime = 3600
+ignoreself = true
+ignoreip = %(known/ignoreip)s 127.0.0.1/8 ::1 ${SELF_IPS}
+EOF
+# Test before applying; restore previous configuration if validation fails.
+if ! fail2ban-client -t; then
+  restore_fail2ban
+  log_error "Fail2ban configuration rejected; previous files restored."
+  exit 1
+fi
+if ! systemctl enable fail2ban; then restore_fail2ban; exit 1; fi
+if systemctl is-active --quiet fail2ban; then
+  if ! fail2ban-client reload; then
+    restore_fail2ban
+    exit 1
+  fi
+else
+  if ! systemctl start fail2ban; then
+    restore_fail2ban
+    exit 1
+  fi
+fi
+# Stopping the legacy jails releases their bans; check effective runtime state.
+if fail2ban-client status nginx-bad-request >/dev/null 2>&1 || fail2ban-client status nginx-botsearch >/dev/null 2>&1; then
+  log_error "A legacy Nginx jail remains active; check later jail.d overrides."
+  restore_fail2ban
+  exit 1
+fi
+fail2ban-client status m360-nginx-scanner
+for addr in $SELF_IPS; do
+  fail2ban-client set m360-nginx-scanner unbanip "$addr" >/dev/null 2>&1 || true
 done
-
-log_success "Fail2ban active (self-IPs whitelisted) and monitoring /var/log/nginx/*access*.log across all domains."
+log_success "Fail2ban scanner protection active; generic HTTP status banning disabled. Backup: $F2B_BACKUP"
 
 # ==============================================================================
 # SUMMARY & VERIFICATION
@@ -464,13 +487,13 @@ echo -e "${GREEN}${BOLD}========================================================
 echo -e "  ${BOLD}• Nginx Version:${NC}      ${CYAN}${NEW_NGINX_VER:-unknown}${NC}"
 echo -e "  ${BOLD}• Kernel ASLR:${NC}        ${CYAN}Enabled (randomize_va_space = 2)${NC}"
 echo -e "  ${BOLD}• Nginx Bot Snippet:${NC}  ${CYAN}/etc/nginx/snippets/bot-protection.conf${NC}"
-echo -e "  ${BOLD}• Nginx Rate Limit:${NC}   ${CYAN}30 req/s (burst=50 nodelay)${NC}"
-echo -e "  ${BOLD}• Fail2ban Jails:${NC}     ${CYAN}nginx-botsearch, nginx-bad-request (24h ban)${NC}"
+echo -e "  ${BOLD}• Nginx Rate Limit:${NC}   ${CYAN}30 req/s (burst=50; dry-run for managed limits)${NC}"
+echo -e "  ${BOLD}• Fail2ban Jails:${NC}     ${CYAN}m360-nginx-scanner (1h ban); legacy jails disabled${NC}"
 echo -e "  ${BOLD}• Config Backup:${NC}      ${CYAN}$BACKUP_DIR${NC}"
 echo ""
 echo -e "${BOLD}Useful Verification Commands:${NC}"
-echo -e "  Test HTTP 444 drop:   ${CYAN}curl -I -k http://localhost/firebase-key.json${NC}"
-echo -e "  Check Fail2ban bans:  ${CYAN}sudo fail2ban-client status nginx-botsearch${NC}"
-echo -e "  Unban an IP:          ${CYAN}sudo fail2ban-client set nginx-botsearch unbanip <IP>${NC}"
+echo -e "  Test HTTP 444 drop:   ${CYAN}curl -I -k http://localhost/.env${NC}"
+echo -e "  Check Fail2ban bans:  ${CYAN}sudo fail2ban-client status m360-nginx-scanner${NC}"
+echo -e "  Unban an IP:          ${CYAN}sudo fail2ban-client set m360-nginx-scanner unbanip <IP>${NC}"
 echo -e "  Live Nginx logs:      ${CYAN}sudo tail -f /var/log/nginx/access.log${NC}"
 echo -e "======================================================================\n"
