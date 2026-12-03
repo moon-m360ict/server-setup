@@ -371,24 +371,43 @@ log_success "Nginx upgraded, hardened, and restarted successfully."
 log_info "Layer 2/3: Installing & configuring Fail2ban..."
 apt-get install -y fail2ban >/dev/null
 
-# Ensure nginx-bad-request filter exists (some Ubuntu versions omit it)
-if [ ! -f /etc/fail2ban/filter.d/nginx-bad-request.conf ]; then
-  log_info "Creating missing /etc/fail2ban/filter.d/nginx-bad-request.conf filter..."
-  cat > /etc/fail2ban/filter.d/nginx-bad-request.conf <<'EOF'
+# Ensure nginx-bad-request filter only bans 400/444 (avoid false-positive bans on normal API/website 404s)
+log_info "Configuring /etc/fail2ban/filter.d/nginx-bad-request.conf (400/444 only)..."
+cat > /etc/fail2ban/filter.d/nginx-bad-request.conf <<'EOF'
 [Definition]
-failregex = ^<HOST> - .* "(GET|POST|HEAD|PUT|DELETE|OPTIONS|PATCH) .* HTTP/.*" (400|403|404|444) .*$
+failregex = ^<HOST> - .* "(GET|POST|HEAD|PUT|DELETE|OPTIONS|PATCH) .* HTTP/.*" (400|444) .*$
 ignoreregex =
 EOF
-fi
+
+# Collect all server IPs (localhost + private + public + optional FAIL2BAN_WHITELIST) to prevent self-blocking
+SELF_PUBLIC_IP=$(curl -s --max-time 4 https://ifconfig.me || curl -s --max-time 4 https://api.ipify.org || true)
+SELF_PRIVATE_IPS=$(hostname -I 2>/dev/null || true)
+IGNORE_IPS="127.0.0.1/8 ::1 ${SELF_PRIVATE_IPS} ${SELF_PUBLIC_IP} ${FAIL2BAN_WHITELIST:-}"
+IGNORE_IPS=$(echo "$IGNORE_IPS" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' ' | sed 's/ *$//')
+log_info "Fail2ban whitelist (ignoreip): $IGNORE_IPS"
 
 JAIL_LOCAL="/etc/fail2ban/jail.local"
 touch "$JAIL_LOCAL"
 
-python3 - <<'PYEOF'
+IGNORE_IPS="$IGNORE_IPS" python3 - <<'PYEOF'
+import os
+import re
 from pathlib import Path
 
 jail_path = Path("/etc/fail2ban/jail.local")
 text = jail_path.read_text()
+ignore_ips = os.environ.get("IGNORE_IPS", "127.0.0.1/8 ::1").strip()
+
+# Ensure [DEFAULT] has ignoreip so the server never bans itself
+if "[DEFAULT]" in text:
+    if re.search(r'(?m)^ignoreip\s*=', text):
+        text = re.sub(r'(?m)^ignoreip\s*=.*$', f'ignoreip = {ignore_ips}', text, count=1)
+    else:
+        text = text.replace("[DEFAULT]", f"[DEFAULT]\nignoreip = {ignore_ips}", 1)
+    print(f"  [UPDATED] [DEFAULT] ignoreip in {jail_path}")
+else:
+    text = f"[DEFAULT]\nignoreip = {ignore_ips}\n\n" + text.lstrip("\n")
+    print(f"  [ADDED]   [DEFAULT] ignoreip to {jail_path}")
 
 jails = {
     "nginx-botsearch": """
@@ -413,22 +432,27 @@ bantime  = 86400
 """
 }
 
-updated = False
 for name, block in jails.items():
     if f"[{name}]" in text:
         print(f"  [OK]      [{name}] already configured in {jail_path}")
     else:
         text = text.rstrip() + "\n" + block
-        updated = True
         print(f"  [ADDED]   [{name}] to {jail_path}")
 
-if updated:
-    jail_path.write_text(text.lstrip("\n"))
+jail_path.write_text(text.lstrip("\n"))
 PYEOF
 
 systemctl enable fail2ban
 systemctl restart fail2ban
-log_success "Fail2ban active and monitoring /var/log/nginx/*access*.log across all domains."
+
+# Unban any whitelisted self IPs in case they were banned previously
+for ip in $IGNORE_IPS; do
+  [[ "$ip" == */* || "$ip" == "::1" ]] && continue
+  fail2ban-client set nginx-botsearch unbanip "$ip" >/dev/null 2>&1 || true
+  fail2ban-client set nginx-bad-request unbanip "$ip" >/dev/null 2>&1 || true
+done
+
+log_success "Fail2ban active (self-IPs whitelisted) and monitoring /var/log/nginx/*access*.log across all domains."
 
 # ==============================================================================
 # SUMMARY & VERIFICATION
