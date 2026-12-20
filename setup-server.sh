@@ -47,6 +47,8 @@ fi
 TRACK_SWAP_CREATED=false
 TRACK_PG_DB_CREATED=false
 TRACK_PG_USER_CREATED=false
+TRACK_MYSQL_DB_CREATED=false
+TRACK_MYSQL_USER_CREATED=false
 TRACK_APP_DIR_CREATED=false
 TRACK_PM2_STARTED=false
 TRACK_NGINX_CONF_CREATED=false
@@ -72,6 +74,8 @@ cleanup_and_exit() {
   if [ "$TRACK_SWAP_CREATED" = true ] || \
      [ "$TRACK_PG_DB_CREATED" = true ] || \
      [ "$TRACK_PG_USER_CREATED" = true ] || \
+     [ "$TRACK_MYSQL_DB_CREATED" = true ] || \
+     [ "$TRACK_MYSQL_USER_CREATED" = true ] || \
      [ "$TRACK_APP_DIR_CREATED" = true ] || \
      [ "$TRACK_PM2_STARTED" = true ] || \
      [ "$TRACK_NGINX_CONF_CREATED" = true ]; then
@@ -87,6 +91,8 @@ cleanup_and_exit() {
   [ "$TRACK_APP_DIR_CREATED" = true ] && echo -e "  • Application Directory:  ${CYAN}$APP_DIR${NC}"
   [ "$TRACK_PG_DB_CREATED" = true ] && echo -e "  • PostgreSQL Database:    ${CYAN}$DB_NAME${NC}"
   [ "$TRACK_PG_USER_CREATED" = true ] && echo -e "  • PostgreSQL User:        ${CYAN}$DB_USER${NC}"
+  [ "$TRACK_MYSQL_DB_CREATED" = true ] && echo -e "  • MySQL Database:         ${CYAN}$DB_NAME${NC}"
+  [ "$TRACK_MYSQL_USER_CREATED" = true ] && echo -e "  • MySQL User:             ${CYAN}$DB_USER${NC}"
   [ "$TRACK_PM2_STARTED" = true ] && echo -e "  • PM2 Process:            ${CYAN}server${NC}"
   [ "$TRACK_NGINX_CONF_CREATED" = true ] && echo -e "  • Nginx Site Config:      ${CYAN}/etc/nginx/sites-available/$DOMAIN_NAME${NC}"
   [ "$TRACK_SWAP_CREATED" = true ] && echo -e "  • Swapfile (2GB):         ${CYAN}/swapfile${NC}"
@@ -119,6 +125,16 @@ cleanup_and_exit() {
     if [ "$TRACK_PG_USER_CREATED" = true ]; then
       log_info "Dropping PostgreSQL user '$DB_USER'..."
       sudo -u postgres psql -c "DROP USER IF EXISTS \"$DB_USER\";" 2>/dev/null || true
+    fi
+
+    if [ "$TRACK_MYSQL_DB_CREATED" = true ]; then
+      log_info "Dropping MySQL database '$DB_NAME'..."
+      mysql -e "DROP DATABASE IF EXISTS \`$DB_NAME\`;" 2>/dev/null || true
+    fi
+
+    if [ "$TRACK_MYSQL_USER_CREATED" = true ]; then
+      log_info "Dropping MySQL user '$DB_USER'..."
+      mysql -e "DROP USER IF EXISTS '$DB_USER'@'localhost'; DROP USER IF EXISTS '$DB_USER'@'%';" 2>/dev/null || true
     fi
 
     if [ "$TRACK_APP_DIR_CREATED" = true ] && [ -d "$APP_DIR" ]; then
@@ -252,6 +268,8 @@ APP_PORT=""
 NODE_VERSION="lts/*"
 REPO_NAME=""
 CLEAN_APP_NAME=""
+DB_TYPE="postgresql"
+DB_PORT="5432"
 DB_NAME=""
 DB_USER=""
 DB_PASS=""
@@ -444,24 +462,60 @@ if [ "$CURRENT_STEP" -eq 2 ]; then
 fi
 
 # ==============================================================================
-# STEP 3: PostgreSQL Database Configuration
+# STEP 3: Database Configuration (PostgreSQL / MySQL)
 # ==============================================================================
 if [ "$CURRENT_STEP" -eq 3 ]; then
-  print_step_banner "3" "$TOTAL_STEPS" "PostgreSQL Database Configuration"
+  print_step_banner "3" "$TOTAL_STEPS" "Database Configuration (PostgreSQL / MySQL)"
   print_nav_hint_skip
-  print_info_field "The script will automatically install PostgreSQL and create this database & user."
+  print_info_field "Choose your database engine (PostgreSQL or MySQL), or type 'skip' to skip DB setup."
+  echo -e "    ${CYAN}1)${NC} PostgreSQL ${GREEN}(default)${NC}"
+  echo -e "    ${CYAN}2)${NC} MySQL"
   echo ""
 
   SKIP_POSTGRES=false
-
-  print_example_field "${CLEAN_APP_NAME}_db"
   while true; do
-    _prompt_read _IN "👉 Enter Database Name [${DB_NAME:-required}] (or 'skip'/'back'/'exit'): "
+    _prompt_read _IN "👉 Select Database [1=PostgreSQL, 2=MySQL, skip/back/exit] [default: 1]: "
     _resolve_nav "$_IN"
     [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
     [[ "$_NAV_ACTION" == "skip" ]] && {
       SKIP_POSTGRES=true
-      log_warn "PostgreSQL step skipped. No database will be installed or configured."
+      DB_TYPE="skip"
+      log_warn "Database step skipped. No database will be installed or configured."
+      CURRENT_STEP=4; break
+    }
+    _IN=$(echo "${_IN:-1}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    case "$_IN" in
+      1|pg|postgres|postgresql)
+        DB_TYPE="postgresql"
+        DB_PORT="5432"
+        DB_LABEL="PostgreSQL"
+        echo -e "   ${GREEN}✓ Selected Database:${NC} ${BOLD}PostgreSQL (Port 5432)${NC}"
+        break
+        ;;
+      2|mysql|my)
+        DB_TYPE="mysql"
+        DB_PORT="3306"
+        DB_LABEL="MySQL"
+        echo -e "   ${GREEN}✓ Selected Database:${NC} ${BOLD}MySQL (Port 3306)${NC}"
+        break
+        ;;
+      *)
+        log_warn "Invalid selection '$_IN'. Enter 1 (PostgreSQL), 2 (MySQL), 'skip', 'back', or 'exit'."
+        ;;
+    esac
+  done
+  [ "$CURRENT_STEP" -ne 3 ] && continue
+  echo ""
+
+  print_example_field "${CLEAN_APP_NAME}_db"
+  while true; do
+    _prompt_read _IN "👉 Enter ${DB_LABEL} Database Name [${DB_NAME:-required}] (or 'skip'/'back'/'exit'): "
+    _resolve_nav "$_IN"
+    [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
+    [[ "$_NAV_ACTION" == "skip" ]] && {
+      SKIP_POSTGRES=true
+      DB_TYPE="skip"
+      log_warn "Database step skipped. No database will be installed or configured."
       CURRENT_STEP=4; break
     }
     _IN="${_IN:-$DB_NAME}"
@@ -479,12 +533,13 @@ if [ "$CURRENT_STEP" -eq 3 ]; then
 
   print_example_field "${CLEAN_APP_NAME}_user"
   while true; do
-    _prompt_read _IN "👉 Enter Database Username [${DB_USER:-required}] (or 'skip'/'back'/'exit'): "
+    _prompt_read _IN "👉 Enter ${DB_LABEL} Username [${DB_USER:-required}] (or 'skip'/'back'/'exit'): "
     _resolve_nav "$_IN"
     [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
     [[ "$_NAV_ACTION" == "skip" ]] && {
       SKIP_POSTGRES=true
-      log_warn "PostgreSQL step skipped. No database will be installed or configured."
+      DB_TYPE="skip"
+      log_warn "Database step skipped. No database will be installed or configured."
       CURRENT_STEP=4; break
     }
     _IN="${_IN:-$DB_USER}"
@@ -500,15 +555,16 @@ if [ "$CURRENT_STEP" -eq 3 ]; then
   [ "$CURRENT_STEP" -ne 3 ] && continue
   echo ""
 
-  print_info_field "Password for this PostgreSQL user."
+  print_info_field "Password for this ${DB_LABEL} user."
   print_hint_field "Type a custom password, or press Enter to auto-generate a secure random 16-char password."
   while true; do
-    _prompt_read _IN "👉 Enter Database Password (press Enter to auto-generate) [back/skip]: "
+    _prompt_read _IN "👉 Enter ${DB_LABEL} Password (press Enter to auto-generate) [back/skip]: "
     _resolve_nav "$_IN"
     [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
     [[ "$_NAV_ACTION" == "skip" ]] && {
       SKIP_POSTGRES=true
-      log_warn "PostgreSQL step skipped."
+      DB_TYPE="skip"
+      log_warn "Database step skipped."
       CURRENT_STEP=4; break
     }
     if [ -z "$_IN" ]; then
@@ -523,16 +579,17 @@ if [ "$CURRENT_STEP" -eq 3 ]; then
   [ "$CURRENT_STEP" -ne 3 ] && continue
   echo ""
 
-  print_info_field "Allow external database connections from your local PC (DBeaver, TablePlus, pgAdmin)?"
-  print_hint_field "Opens PostgreSQL port 5432 in firewall and updates pg_hba.conf."
+  print_info_field "Allow external ${DB_LABEL} connections from your local PC (DBeaver, TablePlus, Workbench/pgAdmin)?"
+  print_hint_field "Opens port ${DB_PORT} in firewall and configures remote bind/access."
   print_default_field "${ALLOW_PG_REMOTE:-Y} (press Enter to allow, or 'n' to keep localhost-only)"
   while true; do
-    _prompt_read _IN "👉 Enable remote PostgreSQL access? [Y/n/back/skip]: "
+    _prompt_read _IN "👉 Enable remote ${DB_LABEL} access? [Y/n/back/skip]: "
     _resolve_nav "$_IN"
     [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
     [[ "$_NAV_ACTION" == "skip" ]] && {
       SKIP_POSTGRES=true
-      log_warn "PostgreSQL step skipped."
+      DB_TYPE="skip"
+      log_warn "Database step skipped."
       CURRENT_STEP=4; break
     }
     _IN="${_IN:-${ALLOW_PG_REMOTE:-Y}}"
@@ -549,7 +606,7 @@ if [ "$CURRENT_STEP" -eq 3 ]; then
   PG_CLIENT_IP="0.0.0.0/0"
   SPECIFIC_IP=""
   if [ "$SKIP_POSTGRES" = false ] && [[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]]; then
-    print_info_field "IP Whitelist for remote database access."
+    print_info_field "IP Whitelist for remote ${DB_LABEL} access."
     print_hint_field "For high security, enter your computer's public IP (from https://ipinfo.io/ip)."
     print_hint_field "Press Enter to allow connections from any IP address (0.0.0.0/0)."
     while true; do
@@ -558,7 +615,8 @@ if [ "$CURRENT_STEP" -eq 3 ]; then
       [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=2; break; }
       [[ "$_NAV_ACTION" == "skip" ]] && {
         SKIP_POSTGRES=true
-        log_warn "PostgreSQL step skipped."
+        DB_TYPE="skip"
+        log_warn "Database step skipped."
         CURRENT_STEP=4; break
       }
       SPECIFIC_IP=$(echo "$_IN" | tr -d "[:space:]")
@@ -572,7 +630,7 @@ if [ "$CURRENT_STEP" -eq 3 ]; then
     done
     [ "$CURRENT_STEP" -ne 3 ] && continue
   else
-    echo -e "   ${YELLOW}✓ Remote access disabled (PostgreSQL will only be accessible locally).${NC}"
+    echo -e "   ${YELLOW}✓ Remote access disabled (${DB_LABEL} will only be accessible locally).${NC}"
   fi
 
   CURRENT_STEP=4
@@ -673,7 +731,7 @@ if [ "$CURRENT_STEP" -eq 5 ]; then
   echo -e "  │ ${CYAN}NODE_ENV${NC}=${GREEN}\"PROD\"${NC}"
   if [ "$SKIP_POSTGRES" = false ]; then
     echo -e "  │ ${CYAN}DB_HOST${NC}=${GREEN}\"localhost\"${NC}"
-    echo -e "  │ ${CYAN}DB_PORT${NC}=${GREEN}5432${NC}"
+    echo -e "  │ ${CYAN}DB_PORT${NC}=${GREEN}$DB_PORT${NC}"
     echo -e "  │ ${CYAN}DB_NAME${NC}=${GREEN}\"$DB_NAME\"${NC}"
     echo -e "  │ ${CYAN}DB_USER${NC}=${GREEN}\"$DB_USER\"${NC}"
     echo -e "  │ ${CYAN}DB_PASS${NC}=${GREEN}\"$DB_PASS\"${NC}"
@@ -757,12 +815,13 @@ if [ "$CURRENT_STEP" -eq 5 ]; then
   echo -e "  ${BOLD}🟢 Node.js (NVM):${NC}         ${GREEN}$NODE_VERSION${NC}"
   echo -e "  ${BOLD}🔌 Node.js Internal Port:${NC} ${GREEN}$APP_PORT${NC} (Nginx proxies 80/443 -> $APP_PORT)"
   if [ "$SKIP_POSTGRES" = true ]; then
-    echo -e "  ${BOLD}🗄️ PostgreSQL:${NC}            ${YELLOW}SKIPPED${NC}"
+    echo -e "  ${BOLD}🗄️ Database:${NC}              ${YELLOW}SKIPPED${NC}"
   else
-    echo -e "  ${BOLD}🗄️ PostgreSQL Database:${NC}   ${GREEN}$DB_NAME${NC}"
-    echo -e "  ${BOLD}👤 PostgreSQL User:${NC}       ${GREEN}$DB_USER${NC}"
-    echo -e "  ${BOLD}🔑 PostgreSQL Password:${NC}   ${YELLOW}$DB_PASS${NC}"
-    echo -e "  ${BOLD}🌍 PostgreSQL Remote:${NC}     ${GREEN}${ALLOW_PG_REMOTE:-Y}${NC} (Allowed: ${GREEN}$PG_CLIENT_IP${NC})"
+    echo -e "  ${BOLD}🗄️ Database Engine:${NC}       ${GREEN}${DB_LABEL:-PostgreSQL} (Port: $DB_PORT)${NC}"
+    echo -e "  ${BOLD}🗄️ Database Name:${NC}         ${GREEN}$DB_NAME${NC}"
+    echo -e "  ${BOLD}👤 Database User:${NC}         ${GREEN}$DB_USER${NC}"
+    echo -e "  ${BOLD}🔑 Database Password:${NC}     ${YELLOW}$DB_PASS${NC}"
+    echo -e "  ${BOLD}🌍 Database Remote:${NC}       ${GREEN}${ALLOW_PG_REMOTE:-Y}${NC} (Allowed: ${GREEN}$PG_CLIENT_IP${NC})"
   fi
   if [ "$SKIP_REDIS" = true ]; then
     echo -e "  ${BOLD}⚡ Redis:${NC}                 ${YELLOW}SKIPPED${NC}"
@@ -915,10 +974,67 @@ else
 fi
 
 # ==============================================================================
-# STEP 5: INSTALL & CONFIGURE POSTGRESQL (OFFICIAL REPOSITORY)
+# STEP 5: INSTALL & CONFIGURE DATABASE (POSTGRESQL OR MYSQL)
 # ==============================================================================
 if [ "$SKIP_POSTGRES" = true ]; then
-  log_warn "Step 4/8: PostgreSQL installation skipped by user."
+  log_warn "Step 4/8: Database installation skipped by user."
+elif [ "$DB_TYPE" = "mysql" ]; then
+  if command -v mysql >/dev/null 2>&1; then
+    MYSQL_VERSION=$(mysql --version 2>/dev/null | awk '{print $3}' || echo "installed")
+    log_info "MySQL ($MYSQL_VERSION) is already installed. Skipping package installation."
+  else
+    log_info "Step 4/8: Installing MySQL Server..."
+    apt-get update -y
+    apt-get install -y mysql-server
+    MYSQL_VERSION=$(mysql --version 2>/dev/null | awk '{print $3}' || echo "installed")
+    log_success "Installed MySQL: $MYSQL_VERSION"
+  fi
+
+  systemctl enable mysql >/dev/null 2>&1 || true
+  systemctl is-active --quiet mysql || systemctl start mysql
+
+  DB_PASS_SQL="${DB_PASS//\'/\'\'}"
+  MYSQL_HOST="localhost"
+  if [[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]]; then
+    MYSQL_HOST="${SPECIFIC_IP:-%}"
+  fi
+
+  if mysql -Nse "SELECT COUNT(*) FROM mysql.user WHERE user='$DB_USER' AND host='$MYSQL_HOST';" | grep -q '^1$'; then
+    log_info "MySQL user '$DB_USER'@'$MYSQL_HOST' already exists — skipping user creation."
+    mysql -e "ALTER USER '$DB_USER'@'$MYSQL_HOST' IDENTIFIED BY '$DB_PASS_SQL';"
+  else
+    mysql -e "CREATE USER '$DB_USER'@'$MYSQL_HOST' IDENTIFIED BY '$DB_PASS_SQL';"
+    TRACK_MYSQL_USER_CREATED=true
+    log_success "Created MySQL user '$DB_USER'@'$MYSQL_HOST'."
+  fi
+
+  # Also ensure localhost access if remote host was specific IP or '%'
+  if [ "$MYSQL_HOST" != "localhost" ]; then
+    mysql -e "CREATE USER IF NOT EXISTS '$DB_USER'@'localhost' IDENTIFIED BY '$DB_PASS_SQL';"
+    mysql -e "ALTER USER '$DB_USER'@'localhost' IDENTIFIED BY '$DB_PASS_SQL';"
+  fi
+
+  if mysql -Nse "SHOW DATABASES LIKE '$DB_NAME';" | grep -q "^${DB_NAME}$"; then
+    log_info "MySQL database '$DB_NAME' already exists — skipping database creation."
+  else
+    mysql -e "CREATE DATABASE \`$DB_NAME\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+    TRACK_MYSQL_DB_CREATED=true
+    log_success "Created MySQL database '$DB_NAME'."
+  fi
+
+  mysql -e "GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_USER'@'$MYSQL_HOST';"
+  [ "$MYSQL_HOST" != "localhost" ] && mysql -e "GRANT ALL PRIVILEGES ON \`$DB_NAME\`.* TO '$DB_USER'@'localhost';"
+  mysql -e "FLUSH PRIVILEGES;"
+  log_success "MySQL database '$DB_NAME' and user '$DB_USER' ready."
+
+  if [[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]]; then
+    MYSQL_CNF="/etc/mysql/mysql.conf.d/mysqld.cnf"
+    if [ -f "$MYSQL_CNF" ]; then
+      sed -i "s/^bind-address.*/bind-address = 0.0.0.0/" "$MYSQL_CNF"
+      systemctl restart mysql
+      log_success "MySQL configured to accept remote connections on port 3306."
+    fi
+  fi
 else
   if command -v psql >/dev/null 2>&1; then
     PG_VERSION=$(sudo -u postgres psql -t -c "SELECT version();" 2>/dev/null | head -n 1 | awk '{print $1, $2}' || echo "installed")
@@ -1083,9 +1199,9 @@ ENVEOF
 if [ "$SKIP_POSTGRES" = false ]; then
   cat >> "$APP_DIR/.env" <<ENVEOF
 
-# PostgreSQL Database Configuration
+# ${DB_LABEL:-Database} Configuration
 DB_HOST="localhost"
-DB_PORT=5432
+DB_PORT=$DB_PORT
 DB_NAME="$DB_NAME"
 DB_USER="$DB_USER"
 DB_PASS="$DB_PASS"
@@ -1271,11 +1387,11 @@ ufw allow 443/tcp
 
 if [ "$SKIP_POSTGRES" = false ] && [[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]]; then
   if [ "$PG_CLIENT_IP" = "0.0.0.0/0" ]; then
-    ufw allow 5432/tcp
-    log_info "UFW: Port 5432 opened for remote PostgreSQL access (all IPs)."
+    ufw allow "${DB_PORT}/tcp"
+    log_info "UFW: Port ${DB_PORT} opened for remote ${DB_LABEL:-Database} access (all IPs)."
   else
-    ufw allow from "$SPECIFIC_IP" to any port 5432 proto tcp
-    log_info "UFW: Port 5432 opened for PostgreSQL specifically from $SPECIFIC_IP."
+    ufw allow from "$SPECIFIC_IP" to any port "$DB_PORT" proto tcp
+    log_info "UFW: Port ${DB_PORT} opened for ${DB_LABEL:-Database} specifically from $SPECIFIC_IP."
   fi
 fi
 
@@ -1315,16 +1431,18 @@ echo -e "  Application Path:     ${CYAN}$APP_DIR${NC}"
 echo -e "  SSL Auto-Renew:       ${GREEN}Enabled (Certbot Systemd Timer)${NC}"
 
 if [ "$SKIP_POSTGRES" = true ]; then
-  echo -e "\n${BOLD}🗄️ PostgreSQL Database:${NC}  ${YELLOW}SKIPPED${NC}"
+  echo -e "\n${BOLD}🗄️ Database:${NC}             ${YELLOW}SKIPPED${NC}"
 else
-  echo -e "\n${BOLD}🗄️ Database Credentials (Local Machine / DBeaver / pgAdmin):${NC}"
+  DB_URI_SCHEME="postgresql"
+  [ "$DB_TYPE" = "mysql" ] && DB_URI_SCHEME="mysql"
+  echo -e "\n${BOLD}🗄️ ${DB_LABEL:-Database} Credentials (Local Machine / DBeaver / Workbench):${NC}"
   echo -e "  Host / IP:            ${GREEN}$SERVER_IP${NC}"
-  echo -e "  Port:                 ${CYAN}5432${NC}"
+  echo -e "  Port:                 ${CYAN}$DB_PORT${NC}"
   echo -e "  Database Name:        ${CYAN}$DB_NAME${NC}"
   echo -e "  Database User:        ${CYAN}$DB_USER${NC}"
   echo -e "  Database Password:    ${YELLOW}$DB_PASS${NC}"
   echo -e "  Remote Access:        ${GREEN}${ALLOW_PG_REMOTE:-Y} (Allowed: $PG_CLIENT_IP)${NC}"
-  echo -e "  Connection URI:       ${CYAN}postgresql://$DB_USER:$DB_PASS@$SERVER_IP:5432/$DB_NAME${NC}"
+  echo -e "  Connection URI:       ${CYAN}${DB_URI_SCHEME}://$DB_USER:$DB_PASS@$SERVER_IP:$DB_PORT/$DB_NAME${NC}"
 fi
 
 if [ "$SKIP_REDIS" = true ]; then
@@ -1340,7 +1458,7 @@ else
 fi
 
 echo -e "\n${BOLD}🛡️ Security Status:${NC}"
-echo -e "  UFW Firewall:         ${GREEN}Active (SSH 22, HTTP 80, HTTPS 443$([ "$SKIP_POSTGRES" = false ] && [[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]] && echo ", Postgres 5432"))${NC}"
+echo -e "  UFW Firewall:         ${GREEN}Active (SSH 22, HTTP 80, HTTPS 443$([ "$SKIP_POSTGRES" = false ] && [[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]] && echo ", ${DB_LABEL:-DB} $DB_PORT"))${NC}"
 echo -e "  Fail2ban:             ${GREEN}Active (Brute-force protection)${NC}"
 echo -e "  Swap Memory:          ${GREEN}2GB Virtual RAM Active${NC}"
 
@@ -1349,7 +1467,13 @@ echo -e "  View Live Logs:       ${CYAN}pm2 logs${NC}"
 echo -e "  Restart App:          ${CYAN}pm2 reload ecosystem.config.js${NC}"
 echo -e "  Check PM2 Status:     ${CYAN}pm2 status${NC}"
 echo -e "  Check Nginx Status:   ${CYAN}sudo systemctl status nginx${NC}"
-echo -e "  Check Postgres:       ${CYAN}sudo systemctl status postgresql${NC}"
+if [ "$SKIP_POSTGRES" = false ]; then
+  if [ "$DB_TYPE" = "mysql" ]; then
+    echo -e "  Check MySQL:          ${CYAN}sudo systemctl status mysql${NC}"
+  else
+    echo -e "  Check Postgres:       ${CYAN}sudo systemctl status postgresql${NC}"
+  fi
+fi
 echo -e "  Check Redis:          ${CYAN}sudo systemctl status redis-server${NC}"
 echo -e "  Check Memory/Disk:    ${CYAN}free -h && df -h /${NC}"
 echo -e "\n======================================================================\n"
