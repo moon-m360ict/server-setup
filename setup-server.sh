@@ -1113,9 +1113,13 @@ else
     REDIS_VERSION=$(redis-server --version 2>/dev/null | awk '{print $3}' || echo "installed")
     log_info "Redis ($REDIS_VERSION) is already installed. Skipping package installation."
   else
-    log_info "Step 5/8: Setting up official Redis repository for latest stable release..."
-    curl -fsSL https://packages.redis.io/gpg | gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg --yes
-    echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb ${OS_CODENAME} main" > /etc/apt/sources.list.d/redis.list
+    log_info "Step 5/8: Setting up Redis..."
+    if curl -fsSL --retry 3 --max-time 15 https://packages.redis.io/gpg | gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg --yes; then
+      echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb ${OS_CODENAME} main" > /etc/apt/sources.list.d/redis.list
+    else
+      log_warn "Official Redis repo unavailable; falling back to distribution Redis package."
+      rm -f /etc/apt/sources.list.d/redis.list
+    fi
     apt-get update -y
     apt-get install -y redis-server redis-tools || apt-get install -y redis redis-tools
     REDIS_VERSION=$(redis-server --version 2>/dev/null | awk '{print $3}' || echo "latest")
