@@ -101,8 +101,8 @@ cleanup_and_exit() {
 
     if [ "$TRACK_PM2_STARTED" = true ]; then
       log_info "Stopping and deleting PM2 process 'server'..."
-      sudo -u "$CURRENT_USER" pm2 delete server 2>/dev/null || true
-      sudo -u "$CURRENT_USER" pm2 save 2>/dev/null || true
+      sudo -u "$CURRENT_USER" env PATH="${NODE_BIN_DIR:-/usr/local/bin}:$PATH" pm2 delete server 2>/dev/null || true
+      sudo -u "$CURRENT_USER" env PATH="${NODE_BIN_DIR:-/usr/local/bin}:$PATH" pm2 save 2>/dev/null || true
     fi
 
     if [ "$TRACK_NGINX_CONF_CREATED" = true ]; then
@@ -249,6 +249,7 @@ GIT_REPO_URL=""
 GIT_BRANCH=""
 APP_DIR=""
 APP_PORT=""
+NODE_VERSION="lts/*"
 REPO_NAME=""
 CLEAN_APP_NAME=""
 DB_NAME=""
@@ -416,6 +417,27 @@ if [ "$CURRENT_STEP" -eq 2 ]; then
     break
   done
   [ "$CURRENT_STEP" -ne 2 ] && continue
+  echo ""
+
+  print_info_field "Node.js version to install and activate via NVM (Node Version Manager)."
+  print_example_field "lts/* (Latest LTS Stable), 22, 20, 22.14.0"
+  print_default_field "${NODE_VERSION:-lts/*} (press Enter for Latest LTS Stable)"
+  while true; do
+    _prompt_read _IN "👉 Enter Node.js Version [default: ${NODE_VERSION:-lts/*}]: "
+    _resolve_nav "$_IN"
+    [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=1; break; }
+    [[ "$_NAV_ACTION" == "skip" ]] && { log_warn "Node.js version is required. Press Enter to accept default (${NODE_VERSION:-lts/*})."; continue; }
+    _IN="${_IN:-${NODE_VERSION:-lts/*}}"
+    _IN=$(echo "$_IN" | tr -d "[:space:]")
+    if [[ ! "$_IN" =~ ^(lts/\*|lts/[a-zA-Z0-9_-]+|v?[0-9]+(\.[0-9]+){0,2}|node|stable)$ ]]; then
+      log_warn "Invalid Node.js version '$_IN'. Use e.g. lts/*, 22, 20, or 22.14.0."
+      continue
+    fi
+    NODE_VERSION="$_IN"
+    echo -e "   ${GREEN}✓ Configured Node.js Version (NVM):${NC} ${BOLD}$NODE_VERSION${NC}"
+    break
+  done
+  [ "$CURRENT_STEP" -ne 2 ] && continue
 
   CURRENT_STEP=3
   continue
@@ -562,11 +584,34 @@ fi
 # ==============================================================================
 if [ "$CURRENT_STEP" -eq 4 ]; then
   print_step_banner "4" "$TOTAL_STEPS" "Redis Cache Configuration"
-  print_nav_hint_skip
+  print_nav_hint
   print_info_field "In-memory key-value cache and background job queue store (BullMQ, Redis client)."
+  print_default_field "Y (press Enter to install Redis, or 'n' to skip Redis)"
   echo ""
 
   SKIP_REDIS=false
+  while true; do
+    _prompt_read _IN "👉 Do you want to install & configure Redis? [Y/n/back/exit]: "
+    _resolve_nav "$_IN"
+    [[ "$_NAV_ACTION" == "back" ]] && { CURRENT_STEP=3; break; }
+    [[ "$_NAV_ACTION" == "skip" ]] && {
+      SKIP_REDIS=true
+      log_warn "Redis installation skipped. Redis will not be installed or configured."
+      CURRENT_STEP=5; break
+    }
+    _IN="${_IN:-Y}"
+    if [[ "$_IN" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+      SKIP_REDIS=false; break
+    elif [[ "$_IN" =~ ^[Nn]([Oo])?$ ]]; then
+      SKIP_REDIS=true
+      log_warn "Redis installation skipped. Redis will not be installed or configured."
+      CURRENT_STEP=5; break
+    else
+      log_warn "Please enter 'y' to install Redis, 'n' to skip, or 'back'."
+    fi
+  done
+  [ "$CURRENT_STEP" -ne 4 ] && continue
+  echo ""
 
   print_default_field "${REDIS_PORT:-6379} (press Enter to accept default, or type 'skip' to skip Redis)"
   while true; do
@@ -709,6 +754,7 @@ if [ "$CURRENT_STEP" -eq 5 ]; then
     echo -e "  ${BOLD}📦 Git Repository:${NC}        ${GREEN}$GIT_REPO_URL${NC} (Branch: ${GREEN}$GIT_BRANCH${NC})"
   fi
   echo -e "  ${BOLD}📁 Installation Dir:${NC}      ${GREEN}$APP_DIR${NC}"
+  echo -e "  ${BOLD}🟢 Node.js (NVM):${NC}         ${GREEN}$NODE_VERSION${NC}"
   echo -e "  ${BOLD}🔌 Node.js Internal Port:${NC} ${GREEN}$APP_PORT${NC} (Nginx proxies 80/443 -> $APP_PORT)"
   if [ "$SKIP_POSTGRES" = true ]; then
     echo -e "  ${BOLD}🗄️ PostgreSQL:${NC}            ${YELLOW}SKIPPED${NC}"
@@ -769,32 +815,30 @@ OS_CODENAME=$(lsb_release -cs 2>/dev/null || (. /etc/os-release && echo "$VERSIO
 # ==============================================================================
 # STEP 2: SYSTEM UPDATE & ESSENTIAL PACKAGES
 # ==============================================================================
-log_info "Step 1/8: Updating package repository and installing dependencies..."
+log_info "Step 1/8: Checking essential system packages..."
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
-apt-get update -y
-apt-get upgrade -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
 
-apt-get install -y \
-  curl \
-  wget \
-  git \
-  build-essential \
-  ufw \
-  fail2ban \
-  htop \
-  jq \
-  unzip \
-  software-properties-common \
-  apt-transport-https \
-  ca-certificates \
-  gnupg \
-  lsb-release \
-  certbot \
-  python3-certbot-nginx \
-  nginx
+REQUIRED_PKGS=(
+  curl wget git build-essential ufw fail2ban htop jq unzip
+  software-properties-common apt-transport-https ca-certificates
+  gnupg lsb-release certbot python3-certbot-nginx nginx
+)
+MISSING_PKGS=()
+for pkg in "${REQUIRED_PKGS[@]}"; do
+  if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+    MISSING_PKGS+=("$pkg")
+  fi
+done
 
-log_success "System packages installed successfully."
+if [ "${#MISSING_PKGS[@]}" -eq 0 ]; then
+  log_info "All essential system packages are already installed. Skipping package installation."
+else
+  log_info "Installing missing packages: ${MISSING_PKGS[*]}..."
+  apt-get update -y
+  apt-get install -y "${MISSING_PKGS[@]}"
+  log_success "Missing system packages installed successfully."
+fi
 
 # ==============================================================================
 # STEP 3: CONFIGURE 2GB SWAP MEMORY
@@ -819,23 +863,56 @@ else
 fi
 
 # ==============================================================================
-# STEP 4: INSTALL NODE.JS (LATEST ACTIVE LTS) & PM2
+# STEP 4: INSTALL NODE.JS (VIA NVM) & PM2
 # ==============================================================================
-log_info "Step 3/8: Setting up official NodeSource repository for latest Node.js LTS (v22)..."
-mkdir -p /etc/apt/keyrings
-curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg --yes
-NODE_MAJOR=22 # Node.js 22 is the current official Active LTS
-echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_$NODE_MAJOR.x nodistro main" | tee /etc/apt/sources.list.d/nodesource.list
-apt-get update -y
-apt-get install -y nodejs
+NVM_DIR="$USER_HOME/.nvm"
+log_info "Step 3/8: Setting up NVM and Node.js ($NODE_VERSION) for user '$CURRENT_USER'..."
 
-log_success "Node.js version: $(node -v) | npm version: $(npm -v)"
+if [ -s "$NVM_DIR/nvm.sh" ]; then
+  log_info "NVM is already installed at $NVM_DIR. Skipping NVM installation."
+else
+  log_info "Installing NVM (Node Version Manager)..."
+  sudo -u "$CURRENT_USER" env HOME="$USER_HOME" NVM_DIR="$NVM_DIR" bash -c \
+    'curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash'
+  log_success "NVM installed at $NVM_DIR."
+fi
 
-# Update npm to latest and install PM2 globally
-log_info "Updating npm and installing PM2 latest..."
-npm install -g npm@latest pm2@latest
-pm2 startup systemd -u "$CURRENT_USER" --hp "$USER_HOME" || true
-log_success "PM2 latest installed and systemd startup configured."
+NODE_BIN_DIR=$(sudo -u "$CURRENT_USER" env HOME="$USER_HOME" NVM_DIR="$NVM_DIR" NODE_VERSION="$NODE_VERSION" bash -c '
+  set -e
+  . "$NVM_DIR/nvm.sh"
+  if nvm version "$NODE_VERSION" >/dev/null 2>&1 && [ "$(nvm version "$NODE_VERSION")" != "N/A" ]; then
+    echo "[INFO] Node.js ($NODE_VERSION -> $(nvm version "$NODE_VERSION")) already installed via NVM. Skipping install." >&2
+  else
+    echo "[INFO] Installing Node.js ($NODE_VERSION) via NVM..." >&2
+    nvm install "$NODE_VERSION" >&2
+  fi
+  nvm alias default "$NODE_VERSION" >/dev/null
+  nvm use "$NODE_VERSION" >/dev/null
+  dirname "$(which node)"
+')
+
+if [ -z "$NODE_BIN_DIR" ] || [ ! -x "$NODE_BIN_DIR/node" ]; then
+  log_error "Failed to resolve Node.js binary from NVM."
+  exit 1
+fi
+
+log_success "Node.js version: $("$NODE_BIN_DIR/node" -v) | npm version: $(sudo -u "$CURRENT_USER" env PATH="$NODE_BIN_DIR:$PATH" npm -v)"
+
+# Install PM2 globally under the active NVM Node.js if not already installed
+if sudo -u "$CURRENT_USER" env PATH="$NODE_BIN_DIR:$PATH" command -v pm2 >/dev/null 2>&1; then
+  log_info "PM2 is already installed ($(sudo -u "$CURRENT_USER" env PATH="$NODE_BIN_DIR:$PATH" pm2 -v)). Skipping PM2 installation."
+else
+  log_info "Installing PM2 latest..."
+  sudo -u "$CURRENT_USER" env HOME="$USER_HOME" PATH="$NODE_BIN_DIR:$PATH" npm install -g pm2@latest
+  log_success "PM2 installed."
+fi
+
+if systemctl is-enabled "pm2-${CURRENT_USER}" >/dev/null 2>&1; then
+  log_info "PM2 systemd startup service (pm2-${CURRENT_USER}) already enabled. Skipping."
+else
+  env PATH="$NODE_BIN_DIR:$PATH" "$NODE_BIN_DIR/pm2" startup systemd -u "$CURRENT_USER" --hp "$USER_HOME" || true
+  log_success "PM2 systemd startup configured."
+fi
 
 # ==============================================================================
 # STEP 5: INSTALL & CONFIGURE POSTGRESQL (OFFICIAL REPOSITORY)
@@ -843,38 +920,47 @@ log_success "PM2 latest installed and systemd startup configured."
 if [ "$SKIP_POSTGRES" = true ]; then
   log_warn "Step 4/8: PostgreSQL installation skipped by user."
 else
-  log_info "Step 4/8: Setting up official PostgreSQL repository for latest stable release..."
-  curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/postgresql-keyring.gpg --yes
-  echo "deb [signed-by=/usr/share/keyrings/postgresql-keyring.gpg] http://apt.postgresql.org/pub/repos/apt ${OS_CODENAME}-pgdg main" > /etc/apt/sources.list.d/pgdg.list
-  apt-get update -y
-  apt-get install -y postgresql postgresql-contrib
+  if command -v psql >/dev/null 2>&1; then
+    PG_VERSION=$(sudo -u postgres psql -t -c "SELECT version();" 2>/dev/null | head -n 1 | awk '{print $1, $2}' || echo "installed")
+    log_info "PostgreSQL ($PG_VERSION) is already installed. Skipping package installation."
+  else
+    log_info "Step 4/8: Setting up official PostgreSQL repository for latest stable release..."
+    curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/postgresql-keyring.gpg --yes
+    echo "deb [signed-by=/usr/share/keyrings/postgresql-keyring.gpg] http://apt.postgresql.org/pub/repos/apt ${OS_CODENAME}-pgdg main" > /etc/apt/sources.list.d/pgdg.list
+    apt-get update -y
+    apt-get install -y postgresql postgresql-contrib
+    PG_VERSION=$(sudo -u postgres psql -t -c "SELECT version();" | head -n 1 | awk '{print $1, $2}')
+    log_success "Installed PostgreSQL: $PG_VERSION"
+  fi
 
-  systemctl enable postgresql
-  systemctl start postgresql
-
-  PG_VERSION=$(sudo -u postgres psql -t -c "SELECT version();" | head -n 1 | awk '{print $1, $2}')
-  log_success "Installed PostgreSQL: $PG_VERSION"
+  systemctl enable postgresql >/dev/null 2>&1 || true
+  systemctl is-active --quiet postgresql || systemctl start postgresql
 
   # Escape single quotes in password for SQL
   DB_PASS_SQL="${DB_PASS//\'/\'\'}"
 
-  # Create Database and User
-  sudo -u postgres psql -tc "SELECT 1 FROM pg_roles WHERE rolname = '$DB_USER'" | grep -q 1 || {
+  # Create Database and User (skip if already exists)
+  if sudo -u postgres psql -tc "SELECT 1 FROM pg_roles WHERE rolname = '$DB_USER'" | grep -q 1; then
+    log_info "PostgreSQL user '$DB_USER' already exists — skipping user creation."
+    sudo -u postgres psql -c "ALTER USER \"$DB_USER\" WITH PASSWORD '$DB_PASS_SQL';" >/dev/null
+  else
     sudo -u postgres psql -c "CREATE USER \"$DB_USER\" WITH PASSWORD '$DB_PASS_SQL';"
     TRACK_PG_USER_CREATED=true
-  }
+    log_success "Created PostgreSQL user '$DB_USER'."
+  fi
 
-  sudo -u postgres psql -c "ALTER USER \"$DB_USER\" WITH PASSWORD '$DB_PASS_SQL';"
-
-  sudo -u postgres psql -tc "SELECT 1 FROM pg_database WHERE datname = '$DB_NAME'" | grep -q 1 || {
+  if sudo -u postgres psql -tc "SELECT 1 FROM pg_database WHERE datname = '$DB_NAME'" | grep -q 1; then
+    log_info "PostgreSQL database '$DB_NAME' already exists — skipping database creation."
+  else
     sudo -u postgres psql -c "CREATE DATABASE \"$DB_NAME\" OWNER \"$DB_USER\";"
     TRACK_PG_DB_CREATED=true
-  }
+    log_success "Created PostgreSQL database '$DB_NAME'."
+  fi
 
-  sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE \"$DB_NAME\" TO \"$DB_USER\";"
-  sudo -u postgres psql -d "$DB_NAME" -c "GRANT ALL ON SCHEMA public TO \"$DB_USER\";" || true
+  sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE \"$DB_NAME\" TO \"$DB_USER\";" >/dev/null
+  sudo -u postgres psql -d "$DB_NAME" -c "GRANT ALL ON SCHEMA public TO \"$DB_USER\";" >/dev/null 2>&1 || true
 
-  log_success "PostgreSQL database '$DB_NAME' and user '$DB_USER' configured successfully."
+  log_success "PostgreSQL database '$DB_NAME' and user '$DB_USER' ready."
 
   # Configure remote access (DBeaver / pgAdmin / TablePlus from local PC)
   if [ "$SKIP_POSTGRES" = false ] && [[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]]; then
@@ -907,11 +993,18 @@ fi
 if [ "$SKIP_REDIS" = true ]; then
   log_warn "Step 5/8: Redis installation skipped by user."
 else
-  log_info "Step 5/8: Setting up official Redis repository for latest stable release..."
-  curl -fsSL https://packages.redis.io/gpg | gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg --yes
-  echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb ${OS_CODENAME} main" > /etc/apt/sources.list.d/redis.list
-  apt-get update -y
-  apt-get install -y redis-server redis-tools || apt-get install -y redis redis-tools
+  if command -v redis-server >/dev/null 2>&1; then
+    REDIS_VERSION=$(redis-server --version 2>/dev/null | awk '{print $3}' || echo "installed")
+    log_info "Redis ($REDIS_VERSION) is already installed. Skipping package installation."
+  else
+    log_info "Step 5/8: Setting up official Redis repository for latest stable release..."
+    curl -fsSL https://packages.redis.io/gpg | gpg --dearmor -o /usr/share/keyrings/redis-archive-keyring.gpg --yes
+    echo "deb [signed-by=/usr/share/keyrings/redis-archive-keyring.gpg] https://packages.redis.io/deb ${OS_CODENAME} main" > /etc/apt/sources.list.d/redis.list
+    apt-get update -y
+    apt-get install -y redis-server redis-tools || apt-get install -y redis redis-tools
+    REDIS_VERSION=$(redis-server --version 2>/dev/null | awk '{print $3}' || echo "latest")
+    log_success "Installed Redis ($REDIS_VERSION)."
+  fi
 
   # Set supervised systemd in redis.conf
   if [ -f "/etc/redis/redis.conf" ]; then
@@ -931,8 +1024,7 @@ else
 
   systemctl enable redis-server 2>/dev/null || systemctl enable redis 2>/dev/null || true
   systemctl restart redis-server 2>/dev/null || systemctl restart redis 2>/dev/null || true
-  REDIS_VERSION=$(redis-server --version 2>/dev/null | awk '{print $3}' || echo "latest")
-  log_success "Installed Redis ($REDIS_VERSION) running on port $REDIS_PORT."
+  log_success "Redis ($REDIS_VERSION) running on port $REDIS_PORT."
 fi
 
 # ==============================================================================
@@ -1020,15 +1112,15 @@ log_success ".env configuration saved securely at $APP_DIR/.env"
 if [ -f "package.json" ]; then
   # Install dependencies
   log_info "Installing application dependencies..."
-  sudo -u "$CURRENT_USER" npm install --prefer-offline --no-audit --no-fund
+  sudo -u "$CURRENT_USER" env HOME="$USER_HOME" PATH="$NODE_BIN_DIR:$PATH" npm install --prefer-offline --no-audit --no-fund
 
   # Build TypeScript / Project if configured
   if grep -q '"build":' package.json; then
     log_info "Running project build script (npm run build)..."
-    sudo -u "$CURRENT_USER" npm run build || true
+    sudo -u "$CURRENT_USER" env HOME="$USER_HOME" PATH="$NODE_BIN_DIR:$PATH" npm run build || true
   elif [ -f "tsconfig.json" ] && [ ! -d "dist" ]; then
     log_info "Building TypeScript project (npx tsc)..."
-    sudo -u "$CURRENT_USER" npx tsc || true
+    sudo -u "$CURRENT_USER" env HOME="$USER_HOME" PATH="$NODE_BIN_DIR:$PATH" npx tsc || true
   fi
 
   # Create credentials dir if needed
@@ -1037,7 +1129,7 @@ if [ -f "package.json" ]; then
 
   # Launch or reload with PM2 as the standard user (do not inject shell env; app reads .env)
   log_info "Starting application with PM2 Cluster Mode..."
-  sudo -u "$CURRENT_USER" bash <<EOF
+  sudo -u "$CURRENT_USER" env HOME="$USER_HOME" PATH="$NODE_BIN_DIR:$PATH" bash <<EOF
 cd "$APP_DIR"
 if [ -f "ecosystem.config.js" ]; then
   pm2 reload ecosystem.config.js || pm2 start ecosystem.config.js
@@ -1152,12 +1244,16 @@ nginx -t
 systemctl reload nginx || systemctl restart nginx
 log_success "Nginx reverse proxy configured for $DOMAIN_NAME on port $APP_PORT."
 
-# Setup SSL with Let's Encrypt Certbot
-log_info "Step 8/8: Installing Let's Encrypt SSL certificate..."
-certbot --nginx -d "$DOMAIN_NAME" --non-interactive --agree-tos -m "$SSL_EMAIL" --redirect || {
-  log_warn "Certbot automated issuance failed. Please ensure DNS A-record for $DOMAIN_NAME points to this server IP."
-  log_warn "You can run 'certbot --nginx -d $DOMAIN_NAME' manually once DNS propagates."
-}
+# Setup SSL with Let's Encrypt Certbot (skip if certificate already exists)
+log_info "Step 8/8: Checking Let's Encrypt SSL certificate..."
+if [ -f "/etc/letsencrypt/live/$DOMAIN_NAME/fullchain.pem" ]; then
+  log_info "SSL certificate for $DOMAIN_NAME already exists. Skipping Certbot issuance."
+else
+  certbot --nginx -d "$DOMAIN_NAME" --non-interactive --agree-tos -m "$SSL_EMAIL" --redirect || {
+    log_warn "Certbot automated issuance failed. Please ensure DNS A-record for $DOMAIN_NAME points to this server IP."
+    log_warn "You can run 'certbot --nginx -d $DOMAIN_NAME' manually once DNS propagates."
+  }
+fi
 
 # Setup automated SSL renewal test
 systemctl enable certbot.timer 2>/dev/null || true
@@ -1183,7 +1279,11 @@ if [ "$SKIP_POSTGRES" = false ] && [[ "$ALLOW_PG_REMOTE" =~ ^[Yy]$ ]]; then
   fi
 fi
 
-ufw --force enable
+if ufw status 2>/dev/null | grep -q "Status: active"; then
+  log_info "UFW Firewall is already active (rules updated)."
+else
+  ufw --force enable
+fi
 
 systemctl enable fail2ban 2>/dev/null || true
 systemctl restart fail2ban 2>/dev/null || true
