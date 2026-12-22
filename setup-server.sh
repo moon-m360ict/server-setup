@@ -1405,8 +1405,54 @@ else
   ufw --force enable
 fi
 
-systemctl enable fail2ban 2>/dev/null || true
-systemctl restart fail2ban 2>/dev/null || true
+# Configure Fail2ban
+if ! command -v fail2ban-client >/dev/null 2>&1; then
+  log_info "Installing Fail2ban..."
+  apt-get update -y
+  apt-get install -y fail2ban
+fi
+
+if [ ! -f /etc/fail2ban/filter.d/nginx-bad-request.conf ]; then
+  cat > /etc/fail2ban/filter.d/nginx-bad-request.conf <<'EOF'
+[Definition]
+failregex = ^<HOST> - .* "(GET|POST|HEAD|PUT|DELETE|OPTIONS|PATCH) .* HTTP/.*" (400|403|404|444) .*$
+ignoreregex =
+EOF
+fi
+
+mkdir -p /var/log/nginx
+touch /var/log/nginx/access.log
+
+log_info "Configuring /etc/fail2ban/jail.local..."
+cat > /etc/fail2ban/jail.local <<'EOF'
+[DEFAULT]
+bantime = 86400
+findtime = 60
+maxretry = 30
+backend = auto
+banaction = iptables-multiport
+
+[nginx-botsearch]
+enabled = true
+port = http,https
+filter = nginx-botsearch
+logpath = /var/log/nginx/access.log
+maxretry = 4
+findtime = 60
+bantime = 86400
+
+[nginx-bad-request]
+enabled = true
+port = http,https
+filter = nginx-bad-request
+logpath = /var/log/nginx/access.log
+maxretry = 30
+findtime = 60
+bantime = 86400
+EOF
+
+systemctl enable fail2ban
+systemctl restart fail2ban
 log_success "UFW Firewall & Fail2ban active."
 
 # Clear trap so normal successful completion does not trigger error cleanup
