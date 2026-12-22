@@ -966,6 +966,13 @@ else
   log_success "PM2 installed."
 fi
 
+# Symlink node, npm, npx, pm2 into /usr/local/bin so they work immediately in existing shells
+for bin in node npm npx pm2; do
+  if [ -x "$NODE_BIN_DIR/$bin" ]; then
+    ln -sf "$NODE_BIN_DIR/$bin" "/usr/local/bin/$bin"
+  fi
+done
+
 if systemctl is-enabled "pm2-${CURRENT_USER}" >/dev/null 2>&1; then
   log_info "PM2 systemd startup service (pm2-${CURRENT_USER}) already enabled. Skipping."
 else
